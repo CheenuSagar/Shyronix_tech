@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { StructuredLogger } from '../core/logger.ts';
@@ -8,9 +9,14 @@ import { detectLanguageTag } from '../speech/sttPipeline.ts';
 
 interface RoomClient {
   ws: WebSocket;
+  peerId: string;
   userId: string;
+  displayName: string;
   orgId: string;
   meetingId: string;
+  micEnabled: boolean;
+  camEnabled: boolean;
+  screenSharing: boolean;
 }
 
 export class MeetingWebSocketGateway {
@@ -46,6 +52,9 @@ export class MeetingWebSocketGateway {
 
       try {
         const actor = this.authService.verifyAccessToken(token);
+        if (actor.scopedMeetingId && actor.scopedMeetingId !== meetingId) {
+          throw new Error('Guest token restricted to another meeting');
+        }
         assertPermission(actor.role, 'meeting:read');
         this.meetingService.getMeeting(actor.orgId, meetingId);
 
@@ -59,13 +68,26 @@ export class MeetingWebSocketGateway {
     });
   }
 
-  broadcast(meetingId: string, event: Record<string, unknown>): void {
+  broadcast(meetingId: string, event: Record<string, unknown>, excludePeerId?: string): void {
     const clients = this.rooms.get(meetingId);
     if (!clients) return;
     const payload = JSON.stringify(event);
     for (const c of clients) {
+      if (excludePeerId && c.peerId === excludePeerId) continue;
       if (c.ws.readyState === WebSocket.OPEN) {
         c.ws.send(payload);
+      }
+    }
+  }
+
+  sendToPeer(meetingId: string, targetPeerId: string, event: Record<string, unknown>): void {
+    const clients = this.rooms.get(meetingId);
+    if (!clients) return;
+    const payload = JSON.stringify(event);
+    for (const c of clients) {
+      if (c.peerId === targetPeerId && c.ws.readyState === WebSocket.OPEN) {
+        c.ws.send(payload);
+        break;
       }
     }
   }
@@ -82,31 +104,84 @@ export class MeetingWebSocketGateway {
 
   private onConnect(
     ws: WebSocket,
-    ctx: { userId: string; orgId: string; role: 'owner' | 'admin' | 'member' | 'viewer'; meetingId: string; lastSequence: number }
+    ctx: {
+      userId: string;
+      orgId: string;
+      displayName: string;
+      role: 'owner' | 'admin' | 'member' | 'viewer';
+      meetingId: string;
+      lastSequence: number;
+    }
   ): void {
-    const client: RoomClient = { ws, userId: ctx.userId, orgId: ctx.orgId, meetingId: ctx.meetingId };
+    const peerId = `peer_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
+    const client: RoomClient = {
+      ws,
+      peerId,
+      userId: ctx.userId,
+      displayName: ctx.displayName || 'Participant',
+      orgId: ctx.orgId,
+      meetingId: ctx.meetingId,
+      micEnabled: true,
+      camEnabled: false,
+      screenSharing: false
+    };
+
     let set = this.rooms.get(ctx.meetingId);
     if (!set) {
       set = new Set();
       this.rooms.set(ctx.meetingId, set);
     }
+
+    const existingPeers = Array.from(set).map((p) => ({
+      peerId: p.peerId,
+      displayName: p.displayName,
+      micEnabled: p.micEnabled,
+      camEnabled: p.camEnabled,
+      screenSharing: p.screenSharing
+    }));
+
     set.add(client);
 
-    // Send initial connection ack + replay any missed transcript segments since lastSequence
     const missed = this.meetingService.listTranscriptSegments(ctx.orgId, ctx.meetingId, ctx.lastSequence);
     ws.send(
       JSON.stringify({
         type: 'connection.ready',
         meetingId: ctx.meetingId,
+        selfPeerId: peerId,
+        selfDisplayName: client.displayName,
+        peers: existingPeers,
         replayedCount: missed.length,
         segments: missed
       })
+    );
+
+    // Notify existing room participants that a new peer joined
+    this.broadcast(
+      ctx.meetingId,
+      {
+        type: 'room.peer_joined',
+        meetingId: ctx.meetingId,
+        peer: {
+          peerId,
+          displayName: client.displayName,
+          micEnabled: client.micEnabled,
+          camEnabled: client.camEnabled,
+          screenSharing: client.screenSharing
+        }
+      },
+      peerId
     );
 
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString('utf8')) as {
           type?: string;
+          targetPeerId?: string;
+          sdp?: unknown;
+          candidate?: unknown;
+          micEnabled?: boolean;
+          camEnabled?: boolean;
+          screenSharing?: boolean;
           speakerLabel?: string;
           text?: string;
           startMs?: number;
@@ -121,11 +196,42 @@ export class MeetingWebSocketGateway {
           return;
         }
 
+        // --- WebRTC Signaling Relay ---
+        if ((msg.type === 'rtc.offer' || msg.type === 'rtc.answer' || msg.type === 'rtc.ice_candidate') && msg.targetPeerId) {
+          this.sendToPeer(ctx.meetingId, msg.targetPeerId, {
+            type: msg.type,
+            fromPeerId: peerId,
+            fromDisplayName: client.displayName,
+            ...(msg.sdp !== undefined ? { sdp: msg.sdp } : {}),
+            ...(msg.candidate !== undefined ? { candidate: msg.candidate } : {})
+          });
+          return;
+        }
+
+        if (msg.type === 'rtc.media_state') {
+          if (typeof msg.micEnabled === 'boolean') client.micEnabled = msg.micEnabled;
+          if (typeof msg.camEnabled === 'boolean') client.camEnabled = msg.camEnabled;
+          if (typeof msg.screenSharing === 'boolean') client.screenSharing = msg.screenSharing;
+          this.broadcast(
+            ctx.meetingId,
+            {
+              type: 'rtc.media_state',
+              peerId,
+              displayName: client.displayName,
+              micEnabled: client.micEnabled,
+              camEnabled: client.camEnabled,
+              screenSharing: client.screenSharing
+            },
+            peerId
+          );
+          return;
+        }
+
         if (msg.type === 'audio.chunk') {
-          // Live audio energy telemetry & optional server-side VAD acknowledgment
           this.broadcast(ctx.meetingId, {
             type: 'audio.telemetry',
             meetingId: ctx.meetingId,
+            peerId,
             rmsLevel: msg.rmsLevel ?? 0,
             chunkBytes: msg.chunkBytes ?? 0,
             timestamp: new Date().toISOString()
@@ -138,7 +244,7 @@ export class MeetingWebSocketGateway {
           this.broadcast(ctx.meetingId, {
             type: 'transcript.partial',
             meetingId: ctx.meetingId,
-            speakerLabel: msg.speakerLabel ?? 'Speaker 1',
+            speakerLabel: msg.speakerLabel ?? client.displayName,
             text: msg.text,
             language: msg.language && msg.language !== 'auto' ? msg.language : detectLanguageTag(msg.text),
             timestamp: new Date().toISOString()
@@ -149,7 +255,7 @@ export class MeetingWebSocketGateway {
         if (msg.type === 'transcript.final' && msg.text) {
           assertPermission(ctx.role, 'transcript:write');
           const saved = this.meetingService.addTranscriptSegment(ctx.orgId, ctx.meetingId, {
-            speakerLabel: msg.speakerLabel ?? 'Speaker 1',
+            speakerLabel: msg.speakerLabel ?? client.displayName,
             text: msg.text,
             startMs: msg.startMs,
             endMs: msg.endMs,
@@ -177,11 +283,17 @@ export class MeetingWebSocketGateway {
       const room = this.rooms.get(ctx.meetingId);
       if (room) {
         room.delete(client);
+        this.broadcast(ctx.meetingId, {
+          type: 'room.peer_left',
+          meetingId: ctx.meetingId,
+          peerId,
+          displayName: client.displayName
+        });
         if (room.size === 0) {
           this.rooms.delete(ctx.meetingId);
         }
       }
-      this.logger.info('ws.disconnect', { meetingId: ctx.meetingId, userId: ctx.userId });
+      this.logger.info('ws.disconnect', { meetingId: ctx.meetingId, userId: ctx.userId, peerId });
     });
   }
 }

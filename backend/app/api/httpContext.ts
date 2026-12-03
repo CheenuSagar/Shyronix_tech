@@ -12,6 +12,8 @@ export interface AuthActor {
   orgId: string;
   email: string;
   role: OrgRole;
+  displayName?: string;
+  scopedMeetingId?: string;
 }
 
 export interface RouteRequest {
@@ -122,6 +124,18 @@ export class ApiRouter {
           throw new ApiError(401, 'UNAUTHORIZED', 'Missing Bearer authorization header');
         }
         actor = this.authService.verifyAccessToken(authHeader.slice(7).trim());
+        // Enforce meeting-scoped guest token isolation
+        if (actor.scopedMeetingId) {
+          const targetMeetingId = matched.params.id ?? url.searchParams.get('meetingId');
+          const allowedGuestPath =
+            targetMeetingId === actor.scopedMeetingId &&
+            (url.pathname.startsWith(`/api/v1/meetings/${actor.scopedMeetingId}`) ||
+              url.pathname === '/api/v1/decisions' ||
+              url.pathname === '/api/v1/action-items');
+          if (!allowedGuestPath) {
+            throw new ApiError(403, 'GUEST_SCOPE_FORBIDDEN', 'Guest call token is restricted to its invited meeting');
+          }
+        }
       }
 
       const ctx: RouteRequest = {
@@ -186,19 +200,27 @@ export class ApiRouter {
 
   private applySecurityHeaders(req: http.IncomingMessage, res: http.ServerResponse, requestId: string): void {
     const origin = req.headers.origin;
+    const configuredOrigins = this.config.frontendOrigin
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const allowAll = configuredOrigins.includes('*');
     const allowedOrigins = new Set([
-      this.config.frontendOrigin,
+      ...configuredOrigins,
       'http://localhost:5173',
       'http://127.0.0.1:5173',
       'http://localhost:4173',
       'http://127.0.0.1:4173',
       'tauri://localhost'
     ]);
-    if (origin && allowedOrigins.has(origin)) {
+    if (allowAll) {
+      res.setHeader('Access-Control-Allow-Origin', origin ?? '*');
+      if (origin) res.setHeader('Vary', 'Origin');
+    } else if (origin && allowedOrigins.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
     } else if (!origin) {
-      res.setHeader('Access-Control-Allow-Origin', this.config.frontendOrigin);
+      res.setHeader('Access-Control-Allow-Origin', configuredOrigins[0] ?? '*');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-Id');

@@ -65,6 +65,7 @@ export interface Meeting {
   durationMs: number;
   isRedacted: boolean;
   shareToken: string | null;
+  inviteToken: string | null;
   createdAt: string;
   updatedAt: string;
 }

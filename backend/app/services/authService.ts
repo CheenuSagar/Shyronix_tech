@@ -163,11 +163,53 @@ export class AuthService {
       .run(new Date().toISOString(), tokenHash);
   }
 
+  issueGuestMeetingToken(input: { orgId: string; meetingId: string; displayName: string }): {
+    accessToken: string;
+    guestId: string;
+    displayName: string;
+    meetingId: string;
+    expiresIn: number;
+  } {
+    const guestId = generateId('gst');
+    const accessToken = signJwt(
+      {
+        sub: guestId,
+        orgId: input.orgId,
+        role: 'member',
+        email: `${guestId}@guest.vinxa.local`,
+        displayName: input.displayName,
+        scopedMeetingId: input.meetingId,
+        type: 'access'
+      },
+      this.config.jwtSecret,
+      this.config.tokenTtlSeconds
+    );
+    return {
+      accessToken,
+      guestId,
+      displayName: input.displayName,
+      meetingId: input.meetingId,
+      expiresIn: this.config.tokenTtlSeconds
+    };
+  }
+
   verifyAccessToken(token: string) {
     const payload = verifyJwt(token, this.config.jwtSecret);
     if (!payload || payload.type !== 'access') {
       throw new ApiError(401, 'UNAUTHORIZED', 'Invalid or expired access token');
     }
+
+    if (payload.scopedMeetingId) {
+      return {
+        userId: payload.sub,
+        orgId: payload.orgId,
+        email: payload.email,
+        role: 'member' as OrgRole,
+        displayName: payload.displayName ?? 'Guest',
+        scopedMeetingId: payload.scopedMeetingId
+      };
+    }
+
     const membership = this.db
       .prepare('SELECT role FROM org_memberships WHERE user_id = ? AND org_id = ?')
       .get(payload.sub, payload.orgId) as { role: OrgRole } | undefined;
@@ -175,11 +217,17 @@ export class AuthService {
     if (!membership) {
       throw new ApiError(403, 'FORBIDDEN', 'Organization membership revoked');
     }
+    const userRow = this.db
+      .prepare('SELECT full_name as fullName FROM users WHERE id = ?')
+      .get(payload.sub) as { fullName: string } | undefined;
+
     return {
       userId: payload.sub,
       orgId: payload.orgId,
       email: payload.email,
-      role: membership.role
+      role: membership.role,
+      displayName: userRow?.fullName ?? payload.email,
+      scopedMeetingId: undefined
     };
   }
 
