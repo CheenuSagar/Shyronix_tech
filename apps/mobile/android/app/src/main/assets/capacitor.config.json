@@ -3,8 +3,13 @@
 	"appName": "VINXA LIVE",
 	"webDir": "../web/dist",
 	"server": {
+		"url": "https://vinxa-live-api.onrender.com",
 		"androidScheme": "https",
-		"cleartext": false
+		"cleartext": false,
+		"allowNavigation": [
+			"vinxa-live-api.onrender.com",
+			"*.onrender.com"
+		]
 	},
 	"android": {
 		"allowMixedContent": false,
