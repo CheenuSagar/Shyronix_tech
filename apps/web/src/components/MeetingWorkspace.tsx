@@ -14,6 +14,7 @@ import {
   ApiClientError,
   buildWsUrl,
   enqueueOfflineSegment,
+  getPublicAppOrigin,
   loadOfflineQueue,
   saveOfflineQueue,
   triggerFileDownload
@@ -110,10 +111,10 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [editSpeaker, setEditSpeaker] = useState('');
   const [editText, setEditText] = useState('');
   const [shareUrl, setShareUrl] = useState<string | null>(() =>
-    meeting.shareToken && typeof window !== 'undefined' ? `${window.location.origin}/?share=${meeting.shareToken}` : null
+    meeting.shareToken && getPublicAppOrigin() ? `${getPublicAppOrigin()}/?share=${meeting.shareToken}` : null
   );
   const [inviteUrl, setInviteUrl] = useState<string | null>(() =>
-    meeting.inviteToken && typeof window !== 'undefined' ? `${window.location.origin}/?join=${meeting.inviteToken}` : null
+    meeting.inviteToken && getPublicAppOrigin() ? `${getPublicAppOrigin()}/?join=${meeting.inviteToken}` : null
   );
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -314,10 +315,10 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     setIsRecording(meeting.status === 'recording');
     setShowRedacted(meeting.isRedacted);
     setShareUrl(
-      meeting.shareToken && typeof window !== 'undefined' ? `${window.location.origin}/?share=${meeting.shareToken}` : null
+      meeting.shareToken && getPublicAppOrigin() ? `${getPublicAppOrigin()}/?share=${meeting.shareToken}` : null
     );
     setInviteUrl(
-      meeting.inviteToken && typeof window !== 'undefined' ? `${window.location.origin}/?join=${meeting.inviteToken}` : null
+      meeting.inviteToken && getPublicAppOrigin() ? `${getPublicAppOrigin()}/?join=${meeting.inviteToken}` : null
     );
     void refreshAll();
   }, [meeting.id]);
@@ -806,7 +807,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     setBusyAction('invite');
     try {
       const res = await apiRequest<{ inviteToken: string }>(`/api/v1/meetings/${meeting.id}/invite`, { method: 'POST', token });
-      const url = `${window.location.origin}/?join=${res.inviteToken}`;
+      const url = `${getPublicAppOrigin()}/?join=${res.inviteToken}`;
       setInviteUrl(url);
       onMeetingUpdated({ ...meeting, inviteToken: res.inviteToken });
       if (navigator.clipboard?.writeText) {
@@ -881,7 +882,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     setBusyAction('share');
     try {
       const res = await apiRequest<{ shareToken: string }>(`/api/v1/meetings/${meeting.id}/share`, { method: 'POST', token });
-      const url = `${window.location.origin}/?share=${res.shareToken}`;
+      const url = `${getPublicAppOrigin()}/?share=${res.shareToken}`;
       setShareUrl(url);
       onMeetingUpdated({ ...meeting, shareToken: res.shareToken });
       if (navigator.clipboard?.writeText) {

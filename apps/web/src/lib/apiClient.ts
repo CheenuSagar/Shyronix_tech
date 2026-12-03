@@ -78,6 +78,12 @@ export function getApiBaseUrl(): string {
   return '';
 }
 
+export function getPublicAppOrigin(): string {
+  const apiBase = getApiBaseUrl();
+  if (apiBase) return apiBase;
+  return typeof window !== 'undefined' ? window.location.origin : '';
+}
+
 export function buildWsUrl(meetingId: string, token: string, lastSequence = 0): string {
   const base = getApiBaseUrl();
   if (base) {
