@@ -2,16 +2,17 @@ FROM node:24-alpine
 WORKDIR /app
 
 COPY package.json tsconfig.base.json ./
-COPY packages/shared-types/package.json ./packages/shared-types/
-COPY backend/package.json ./backend/
-RUN npm install --omit=dev --workspaces=false && npm install ws --no-save
-
-COPY packages/shared-types ./packages/shared-types
+COPY packages ./packages
+COPY apps/web ./apps/web
+COPY apps/desktop/package.json ./apps/desktop/package.json
 COPY backend ./backend
+
+RUN npm install --no-audit --no-fund && npm run build
 
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=4000
+ENV SERVE_STATIC_WEB=true
 EXPOSE 4000
 
-CMD ["node", "backend/app/server.ts"]
+CMD ["sh", "-c", "node backend/scripts/seed-demo.ts && node backend/app/server.ts"]
