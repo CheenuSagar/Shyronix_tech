@@ -1,0 +1,11 @@
+{
+  "name": "@vinxa/ui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/tokens.css",
+  "exports": {
+    "./tokens.css": "./src/tokens.css",
+    "./components": "./src/index.ts"
+  }
+}
