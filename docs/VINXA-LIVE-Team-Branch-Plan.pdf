@@ -1,0 +1,127 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>
+endobj
+5 0 obj
+<< /Length 3297 >>
+stream
+BT
+/F1 10 Tf
+50 760 Td
+14 TL
+(VINXA LIVE -- Team Branch & Module Assignment) Tj
+T* (=============================================) Tj
+T* () Tj
+T* (Repository: https://github.com/CheenuSagar/Shyronix_tech) Tj
+T* (Product: VINXA LIVE -- AI Meeting Intelligence & Command Centre \(Escape Velocity 2.0\)) Tj
+T* (Target Branch: main \(4 Modular Branches Merged via Pull Requests\)) Tj
+T* () Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (1. ARYAN MITTAL | Branch: Aryan-Mittal | Merge Order: 1st \(PR #1\)) Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (Role: Lead / Core Platform, Security, Database & API Gateway) Tj
+T* (Assigned Files: 29 files) Tj
+T* (Modules & Paths:) Tj
+T* (- Workspace Config: package.json, tsconfig.base.json, eslint.config.mjs, .env.example) Tj
+T* (- Shared Domain Contracts: packages/shared-types/src/index.ts) Tj
+T* (- SQLite Database & Migrations: backend/app/models/db.ts, migrations/001 & 002) Tj
+T* (- Security & RBAC: backend/app/security/crypto.ts \(scrypt + JWT\), rbac.ts) Tj
+T* (- Core Infra: config.ts, logger.ts, errors.ts, rateLimiter.ts, validators.ts) Tj
+T* (- API & Live Gateway: httpContext.ts, routes.ts, openapi.ts, wsGateway.ts) Tj
+T* (- Services & Tests: authService.ts, auditService.ts, server.ts, auth-tenant.test.ts) Tj
+T* () Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (2. CHEENU SAGAR | Branch: Cheenu-Sagar | Merge Order: 2nd \(PR #2\)) Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (Role: Speech Pipeline, Recording, India-First NLP, EVIA AI & Governance Backend) Tj
+T* (Assigned Files: 14 files) Tj
+T* (Modules & Paths:) Tj
+T* (- Recording & Audio: backend/app/recording/recordingService.ts, wavCodec.ts) Tj
+T* (- Speech & India-First NLP: sttPipeline.ts \(OpenAI/Deepgram/Sarvam/Local\),) Tj
+T* (piiRedactor.ts \(Aadhaar/PAN/UPI/Phone/Email\), indianDates.ts \(kal/parso/somvar\)) Tj
+T* (- EVIA & AI Intelligence: backend/app/ai/intelligenceEngine.ts \(Summaries,) Tj
+T* (Decisions, Action Items, EVIA Evidence Citations, Conflict Detection\)) Tj
+T* (- Services & Workers: meetingService.ts, enterpriseService.ts, pdfExporter.ts,) Tj
+T* (workers/retentionWorker.ts, scripts/seed-demo.ts) Tj
+T* (- Audio Fixtures & Tests: demo-two-speaker.wav, meeting-recording-speech.test.ts,) Tj
+T* (evia-enterprise-benchmark.test.ts) Tj
+T* () Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (3. KHUSHI KUMARI | Branch: Khushi-Kumari | Merge Order: 3rd \(PR #3\)) Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (Role: Web Command Centre Frontend \(Light Theme UI & Live Meeting Experience\)) Tj
+T* (Assigned Files: 18 files) Tj
+T* (Modules & Paths:) Tj
+T* (- Design System: packages/ui/src/tokens.css, packages/ui/src/index.ts) Tj
+T* (- Web App Shell & Auth: apps/web/src/App.tsx, AuthScreen.tsx, apiClient.ts) Tj
+T* (- Live Meeting Room: MeetingWorkspace.tsx \(Consent Prompt, Mic + Tab Audio) Tj
+T* (getDisplayMedia, Live SpeechRecognition, Highlights, Inline Edit, PDF/MD Export\)) Tj
+T* (- Intelligence & Admin UI: EviaPanel.tsx, ProjectsConflictsView.tsx,) Tj
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>
+endobj
+7 0 obj
+<< /Length 1751 >>
+stream
+BT
+/F1 10 Tf
+50 760 Td
+14 TL
+(EnterpriseAdminView.tsx, PublicShareView.tsx \(Read-Only Share Link View\)) Tj
+T* (- Frontend Tests: apps/web/tests/frontend.test.ts) Tj
+T* () Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (4. SADIQUE | Branch: Sadique | Merge Order: 4th \(PR #4\)) Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (Role: Desktop Companion \(Tauri v2\), DevOps, E2E Automation & Documentation) Tj
+T* (Assigned Files: 33 files) Tj
+T* (Modules & Paths:) Tj
+T* (- Desktop App: apps/desktop/src-tauri/ \(Rust main.rs, Cargo.toml, tauri.conf.json\),) Tj
+T* (nativeBridge.ts, offlineSync.ts, tests/desktop.test.ts) Tj
+T* (- DevOps & CI: docker-compose.yml, infrastructure/docker/*, infrastructure/ci/ci.yml) Tj
+T* (- Automation Scripts: scripts/run-e2e.mjs, export-openapi.mjs, build-desktop.mjs,) Tj
+T* (distribute-to-github.mjs) Tj
+T* (- Documentation \(16 files\): README.md, docs/PRD.md, ARCHITECTURE.md, DATABASE.md,) Tj
+T* (API.md, openapi.json, SECURITY.md, THREAT_MODEL.md, PRIVACY.md, DEPLOYMENT.md,) Tj
+T* (DEVELOPMENT.md, TESTING.md, DEPENDENCY_REGISTER.md, KNOWN_LIMITATIONS.md,) Tj
+T* (ROADMAP.md, BRANCH_PLAN.md) Tj
+T* () Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (HOW TO RUN LOCALLY \(FROM main BRANCH\)) Tj
+T* (--------------------------------------------------------------------------------) Tj
+T* (1. npm install) Tj
+T* (2. cp .env.example .env) Tj
+T* (3. npm run seed:demo) Tj
+T* (4. npm run dev:backend \(starts API on http://127.0.0.1:4000\)) Tj
+T* (5. npm run dev:web \(starts Web UI on http://127.0.0.1:5173\)) Tj
+T* (Demo Login: aarav@vinxalive.demo / DemoUser!2026) Tj
+ET
+endstream
+endobj
+xref
+0 8
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000191 00000 n 
+0000000317 00000 n 
+0000003666 00000 n 
+0000003792 00000 n 
+trailer
+<< /Size 8 /Root 1 0 R >>
+startxref
+5595
+%%EOF

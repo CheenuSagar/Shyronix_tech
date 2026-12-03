@@ -70,7 +70,7 @@ const BRANCH_RULES = [
     branch: 'Sadique',
     title: 'feat(desktop-infra): Tauri v2 companion, offline sync, Docker/CI, Playwright E2E & documentation',
     match: (rel) =>
-      ['README.md', 'docker-compose.yml'].includes(rel) ||
+      ['README.md', 'docker-compose.yml', 'render.yaml'].includes(rel) ||
       rel.startsWith('apps/desktop/') ||
       rel.startsWith('infrastructure/') ||
       rel.startsWith('scripts/') ||
@@ -199,20 +199,40 @@ async function pushBranchFiles(target, branch, commitMessage, files, token) {
 }
 
 async function createAndMergePr(target, branch, title, token) {
-  const pr = await ghApi(target, '/pulls', token, {
-    method: 'POST',
-    body: {
-      title,
-      head: branch,
-      base: 'main',
-      body: `Automated modular integration for **${branch}** as defined in \`docs/BRANCH_PLAN.md\`.`
+  let prNumber;
+  const openPrs = await ghApi(
+    target,
+    `/pulls?state=open&head=${encodeURIComponent(`${target.owner}:${branch}`)}&base=main`,
+    token
+  );
+  if (Array.isArray(openPrs) && openPrs.length > 0) {
+    prNumber = openPrs[0].number;
+  } else {
+    const pr = await ghApi(target, '/pulls', token, {
+      method: 'POST',
+      body: {
+        title,
+        head: branch,
+        base: 'main',
+        body: `Automated modular integration for **${branch}** as defined in \`docs/BRANCH_PLAN.md\`.`
+      }
+    });
+    prNumber = pr.number;
+  }
+
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    try {
+      await ghApi(target, `/pulls/${prNumber}/merge`, token, {
+        method: 'PUT',
+        body: { commit_title: `${title} (#${prNumber})`, merge_method: 'merge' }
+      });
+      console.log(`Merged PR #${prNumber} (${branch} -> main)`);
+      return;
+    } catch (err) {
+      if (attempt === 4) throw err;
+      await new Promise((r) => setTimeout(r, 1500));
     }
-  });
-  await ghApi(target, `/pulls/${pr.number}/merge`, token, {
-    method: 'PUT',
-    body: { commit_title: `${title} (#${pr.number})`, merge_method: 'merge' }
-  });
-  console.log(`Merged PR #${pr.number} (${branch} -> main)`);
+  }
 }
 
 async function main() {
