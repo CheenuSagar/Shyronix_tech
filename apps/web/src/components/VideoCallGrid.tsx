@@ -18,10 +18,16 @@ const VideoTile: React.FC<{ participant: VideoTileParticipant }> = ({ participan
     if (!el) return;
     if (el.srcObject !== participant.stream) {
       el.srcObject = participant.stream;
+      if (participant.stream) {
+        void el.play().catch(() => {});
+      }
     }
   }, [participant.stream]);
 
-  const hasVideo = Boolean(participant.stream && participant.stream.getVideoTracks().some((t) => t.enabled)) && participant.camEnabled;
+  const hasLiveVideoTrack = Boolean(
+    participant.stream && participant.stream.getVideoTracks().some((t) => t.enabled && t.readyState !== 'ended')
+  );
+  const hasVideo = hasLiveVideoTrack && participant.camEnabled;
   const initials = participant.displayName
     .split(/\s+/)
     .map((p) => p[0] ?? '')
