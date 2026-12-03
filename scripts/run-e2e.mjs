@@ -48,23 +48,41 @@ async function main() {
     ? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
     : 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
 
-  const browser = await chromium.launch({ executablePath: exePath, headless: true });
+  const browser = await chromium.launch({
+    executablePath: exePath,
+    headless: true,
+    args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream']
+  });
 
   try {
-    const context = await browser.newContext({ permissions: ['microphone'] });
+    const context = await browser.newContext({ permissions: ['microphone', 'camera'] });
     const page = await context.newPage();
 
-    // Inject API base URL + fake microphone MediaStream when headless lacks physical audio hardware
+    // Inject API base URL + fake audio/video MediaStream when headless lacks physical audio/camera hardware
     await page.addInitScript((apiBase) => {
       window.__VINXA_API_URL__ = apiBase;
       if (!navigator.mediaDevices) navigator.mediaDevices = {};
-      navigator.mediaDevices.getUserMedia = async () => {
-        const ctx = new AudioContext();
-        const osc = ctx.createOscillator();
-        const dest = ctx.createMediaStreamDestination();
-        osc.connect(dest);
-        osc.start();
-        return dest.stream;
+      navigator.mediaDevices.getUserMedia = async (constraints = { audio: true }) => {
+        const stream = new MediaStream();
+        if (constraints.audio) {
+          const ctx = new AudioContext();
+          const osc = ctx.createOscillator();
+          const dest = ctx.createMediaStreamDestination();
+          osc.connect(dest);
+          osc.start();
+          dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+        }
+        if (constraints.video) {
+          const canvas = document.createElement('canvas');
+          canvas.width = 320;
+          canvas.height = 180;
+          const c2d = canvas.getContext('2d');
+          c2d.fillStyle = '#0284c7';
+          c2d.fillRect(0, 0, 320, 180);
+          const vStream = canvas.captureStream(5);
+          vStream.getVideoTracks().forEach((t) => stream.addTrack(t));
+        }
+        return stream;
       };
     }, backendUrl);
 
@@ -92,11 +110,51 @@ async function main() {
     await page.getByRole('button', { name: 'Create Meeting' }).click();
     await page.getByRole('heading', { name: 'RBI UPI Launch Sync' }).waitFor({ timeout: 10000 });
 
-    // Step 4 & 5: Consent Prompt -> Grant microphone permission -> Start recording
-    await page.getByRole('button', { name: 'Start Recording' }).click();
+    // Step 4 & 5: Consent Prompt -> Start Face-to-Face Video Call -> Invite Guest -> Two-User Video Grid
+    await page.getByRole('button', { name: 'Start Video Call' }).click();
     await page.getByRole('dialog', { name: 'Recording Consent Prompt' }).waitFor({ timeout: 10000 });
     await page.getByRole('button', { name: 'Confirm Consent & Start' }).click();
-    await page.getByText('LIVE RECORDING').waitFor({ timeout: 10000 });
+    await page.getByText('LIVE VIDEO CALL').waitFor({ timeout: 10000 });
+    await page.getByTestId('video-tile-local').waitFor({ timeout: 10000 });
+
+    // Generate video invite link and join in a second unauthenticated browser context as Guest "Rohan"
+    await page.getByRole('button', { name: 'Invite to Video Call' }).click();
+    const inviteAnchor = page.locator('a[href*="?join="]');
+    await inviteAnchor.waitFor({ timeout: 10000 });
+    const inviteHref = await inviteAnchor.getAttribute('href');
+
+    const videoGuestContext = await browser.newContext({ permissions: ['microphone', 'camera'] });
+    const videoGuestPage = await videoGuestContext.newPage();
+    await videoGuestPage.addInitScript((apiBase) => {
+      window.__VINXA_API_URL__ = apiBase;
+      if (!navigator.mediaDevices) navigator.mediaDevices = {};
+      navigator.mediaDevices.getUserMedia = async (constraints = { audio: true }) => {
+        const stream = new MediaStream();
+        if (constraints.audio) {
+          const ctx = new AudioContext();
+          const osc = ctx.createOscillator();
+          const dest = ctx.createMediaStreamDestination();
+          osc.connect(dest);
+          osc.start();
+          dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+        }
+        if (constraints.video) {
+          const canvas = document.createElement('canvas');
+          canvas.width = 320;
+          canvas.height = 180;
+          const vStream = canvas.captureStream(5);
+          vStream.getVideoTracks().forEach((t) => stream.addTrack(t));
+        }
+        return stream;
+      };
+    }, backendUrl);
+
+    await videoGuestPage.goto(new URL(inviteHref, webUrl).toString(), { waitUntil: 'networkidle' });
+    await videoGuestPage.locator('#guest-display-name').fill('Rohan');
+    await videoGuestPage.getByRole('button', { name: 'Join Video Call' }).click();
+    await videoGuestPage.getByLabel('Live Video Call Stage').waitFor({ timeout: 10000 });
+    await page.getByText('Rohan', { exact: false }).first().waitFor({ timeout: 10000 });
+    await videoGuestContext.close();
 
     // Step 6: Stream live transcript updates over WebSocket, highlight moment, & upload real 2-speaker WAV fixture
     await page.getByLabel('Speaker Label').fill('Priya Nair');

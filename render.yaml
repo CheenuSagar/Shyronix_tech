@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: vinxa-live-api
+    runtime: docker
+    dockerfilePath: ./infrastructure/docker/Dockerfile.backend
+    plan: free
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: DATABASE_PATH
+        value: /tmp/vinxa-live.db
+      - key: FRONTEND_ORIGIN
+        value: "*"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: REFRESH_SECRET
+        generateValue: true
+      - key: STT_PROVIDER
+        value: local
+      - key: AI_PROVIDER
+        value: local

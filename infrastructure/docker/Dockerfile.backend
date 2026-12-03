@@ -1,8 +1,17 @@
 FROM node:24-alpine
 WORKDIR /app
+
 COPY package.json tsconfig.base.json ./
-COPY packages ./packages
+COPY packages/shared-types/package.json ./packages/shared-types/
+COPY backend/package.json ./backend/
+RUN npm install --omit=dev --workspaces=false && npm install ws --no-save
+
+COPY packages/shared-types ./packages/shared-types
 COPY backend ./backend
-RUN npm install --omit=dev
+
+ENV NODE_ENV=production
+ENV HOST=0.0.0.0
+ENV PORT=4000
 EXPOSE 4000
+
 CMD ["node", "backend/app/server.ts"]
