@@ -1,0 +1,8 @@
+FROM node:24-alpine
+WORKDIR /app
+COPY package.json tsconfig.base.json ./
+COPY packages ./packages
+COPY backend ./backend
+RUN npm install --omit=dev
+EXPOSE 4000
+CMD ["node", "backend/app/server.ts"]

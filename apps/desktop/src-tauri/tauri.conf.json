@@ -1,0 +1,31 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "VINXA LIVE",
+  "version": "1.0.0",
+  "identifier": "in.vinxa.live",
+  "build": {
+    "beforeDevCommand": "npm --workspace=@vinxa/web run dev",
+    "devUrl": "http://127.0.0.1:5173",
+    "beforeBuildCommand": "npm --workspace=@vinxa/web run build",
+    "frontendDist": "../../web/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "VINXA LIVE — Command Centre",
+        "width": 1320,
+        "height": 840,
+        "minWidth": 900,
+        "minHeight": 640,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* https://*.vinxa.in wss://*.vinxa.in"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi", "dmg", "deb", "appimage"]
+  }
+}
