@@ -7,6 +7,7 @@ import { EviaPanel } from './components/EviaPanel.tsx';
 import { MeetingWorkspace } from './components/MeetingWorkspace.tsx';
 import { ProjectsConflictsView } from './components/ProjectsConflictsView.tsx';
 import { PublicShareView } from './components/PublicShareView.tsx';
+import { JoinCallView } from './components/JoinCallView.tsx';
 import {
   apiRequest,
   ApiClientError,
@@ -122,8 +123,13 @@ export const App: React.FC = () => {
     }
   }
 
-  const shareToken =
-    typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('share') : null;
+  const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+  const shareToken = searchParams?.get('share') ?? null;
+  const joinToken = searchParams?.get('join') ?? null;
+
+  if (joinToken) {
+    return <JoinCallView inviteToken={joinToken} />;
+  }
 
   if (shareToken) {
     return <PublicShareView shareToken={shareToken} />;
@@ -392,6 +398,7 @@ export const App: React.FC = () => {
               <MeetingWorkspace
                 token={session.accessToken}
                 meeting={activeMeeting}
+                currentUserName={session.user.fullName}
                 onMeetingUpdated={(updated) => setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)))}
                 onMeetingDeleted={(deletedId) => {
                   const rest = meetings.filter((m) => m.id !== deletedId);

@@ -33,6 +33,22 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
     }
   }
 
+  async function startInstantCall() {
+    setError(null);
+    setLoading(true);
+    try {
+      const session = await apiRequest<AuthSession>('/api/v1/auth/instant', {
+        method: 'POST',
+        body: { fullName: 'Host' }
+      });
+      onAuthenticated(session);
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Could not start instant session');
+    } finally {
+      setLoading(false);
+    }
+  }
+
   function fillDemoCredentials() {
     setMode('login');
     setEmail('aarav@vinxalive.demo');
@@ -147,11 +163,16 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
           </button>
         </form>
 
-        <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--vx-border-subtle)', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-          <span style={{ fontSize: 12, color: 'var(--vx-text-muted)' }}>Seeded demo available</span>
-          <button type="button" className="vx-btn" onClick={fillDemoCredentials}>
-            Use Demo Account
+        <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid var(--vx-border-subtle)', display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <button type="button" className="vx-btn" disabled={loading} onClick={() => void startInstantCall()}>
+            Start Instant Meeting (No Login)
           </button>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+            <span style={{ fontSize: 12, color: 'var(--vx-text-muted)' }}>Seeded demo available</span>
+            <button type="button" className="vx-btn" onClick={fillDemoCredentials}>
+              Use Demo Account
+            </button>
+          </div>
         </div>
       </div>
     </div>
