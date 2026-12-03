@@ -181,4 +181,83 @@ describe('Phase 1 & 2: Recording, Real WAV Audio Pipeline, WebSocket Streaming, 
     assert.equal(parseIndianDeadline('Agle somvar launch karte hain', ref).dueDateIso, '2026-12-07');
     assert.equal(parseIndianDeadline('Submit before 25/12/2026', ref).dueDateIso, '2026-12-25');
   });
+
+  it('supports guest video call invite join, scoped isolation, and WebRTC signaling relay', async () => {
+    const meeting = await fetch(`${baseUrl}/api/v1/meetings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ title: 'Zoom-Style Face-to-Face Sync', language: 'hi-en' })
+    }).then((r) => r.json());
+
+    const otherMeeting = await fetch(`${baseUrl}/api/v1/meetings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ title: 'Private Other Meeting' })
+    }).then((r) => r.json());
+
+    // Create invite link
+    const inv = await fetch(`${baseUrl}/api/v1/meetings/${meeting.id}/invite`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` }
+    }).then((r) => r.json());
+    assert.ok(inv.inviteToken);
+
+    // Guest joins without login
+    const guestJoined = await fetch(`${baseUrl}/api/v1/public/join/${inv.inviteToken}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Rohan Guest' })
+    }).then((r) => r.json());
+    assert.ok(guestJoined.accessToken);
+    assert.equal(guestJoined.displayName, 'Rohan Guest');
+
+    // Guest token MUST be rejected from other meetings
+    const crossGuest = await fetch(`${baseUrl}/api/v1/meetings/${otherMeeting.id}/transcripts`, {
+      headers: { Authorization: `Bearer ${guestJoined.accessToken}` }
+    });
+    assert.equal(crossGuest.status, 403);
+
+    // Connect Host + Guest over WebSocket & relay WebRTC signaling
+    const hostWs = new WebSocket(`ws://127.0.0.1:${port}/ws/v1/meetings/${meeting.id}?token=${token}`);
+    const hostReady = await new Promise<{ selfPeerId: string }>((resolve) => {
+      hostWs.on('message', (d) => {
+        const msg = JSON.parse(d.toString());
+        if (msg.type === 'connection.ready') resolve(msg);
+      });
+    });
+
+    const guestWs = new WebSocket(`ws://127.0.0.1:${port}/ws/v1/meetings/${meeting.id}?token=${guestJoined.accessToken}`);
+    const guestReady = await new Promise<{ selfPeerId: string; peers: Array<{ peerId: string }> }>((resolve) => {
+      guestWs.on('message', (d) => {
+        const msg = JSON.parse(d.toString());
+        if (msg.type === 'connection.ready') resolve(msg);
+      });
+    });
+
+    assert.equal(guestReady.peers.length, 1);
+    assert.equal(guestReady.peers[0].peerId, hostReady.selfPeerId);
+
+    // Guest sends rtc.offer -> Host receives it with fromPeerId
+    const offerReceived = new Promise<{ type: string; fromPeerId: string; sdp: { type: string } }>((resolve) => {
+      hostWs.on('message', (d) => {
+        const msg = JSON.parse(d.toString());
+        if (msg.type === 'rtc.offer') resolve(msg);
+      });
+    });
+
+    guestWs.send(
+      JSON.stringify({
+        type: 'rtc.offer',
+        targetPeerId: hostReady.selfPeerId,
+        sdp: { type: 'offer', sdp: 'v=0-mock-sdp' }
+      })
+    );
+
+    const relayed = await offerReceived;
+    assert.equal(relayed.fromPeerId, guestReady.selfPeerId);
+    assert.equal(relayed.sdp.type, 'offer');
+
+    hostWs.close();
+    guestWs.close();
+  });
 });
