@@ -71,6 +71,10 @@ export function getApiBaseUrl(): string {
   if (typeof window !== 'undefined' && (window as unknown as { __VINXA_API_URL__?: string }).__VINXA_API_URL__) {
     return (window as unknown as { __VINXA_API_URL__: string }).__VINXA_API_URL__;
   }
+  const viteEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  if (viteEnv?.VITE_API_URL) {
+    return viteEnv.VITE_API_URL.replace(/\/$/, '');
+  }
   return '';
 }
 

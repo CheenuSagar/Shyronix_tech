@@ -18,10 +18,17 @@ import {
   saveOfflineQueue,
   triggerFileDownload
 } from '../lib/apiClient.ts';
+import { VideoCallGrid, type VideoTileParticipant } from './VideoCallGrid.tsx';
 
 interface MeetingWorkspaceProps {
   token: string;
   meeting: Meeting;
+  currentUserName?: string;
+  isGuestMode?: boolean;
+  initialVideoStream?: MediaStream | null;
+  initialMicEnabled?: boolean;
+  initialCamEnabled?: boolean;
+  autoStartVideoCall?: boolean;
   onMeetingUpdated: (meeting: Meeting) => void;
   onMeetingDeleted: (meetingId: string) => void;
   onAskEviaAboutMeeting: (meetingId: string, question: string) => void;
@@ -38,9 +45,23 @@ interface BrowserSpeechRecognition {
   stop: () => void;
 }
 
+interface PeerMeta {
+  peerId: string;
+  displayName: string;
+  micEnabled: boolean;
+  camEnabled: boolean;
+  screenSharing?: boolean;
+}
+
 export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   token,
   meeting,
+  currentUserName = 'Speaker 1',
+  isGuestMode = false,
+  initialVideoStream = null,
+  initialMicEnabled = true,
+  initialCamEnabled = true,
+  autoStartVideoCall = false,
   onMeetingUpdated,
   onMeetingDeleted,
   onAskEviaAboutMeeting
@@ -57,17 +78,23 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [wsState, setWsState] = useState<'connecting' | 'connected' | 'disconnected'>('disconnected');
 
-  // Consent & Capture state
+  // Consent, Audio & Video Call state
   const [consentOpen, setConsentOpen] = useState(false);
   const [consentChecked, setConsentChecked] = useState(true);
-  const [captureMode, setCaptureMode] = useState<'mic' | 'mic_and_tab'>('mic');
+  const [captureMode, setCaptureMode] = useState<'mic' | 'mic_and_tab' | 'video_call'>('mic');
   const [micPermission, setMicPermission] = useState<'unknown' | 'granted' | 'denied'>('unknown');
   const [isRecording, setIsRecording] = useState(meeting.status === 'recording');
+  const [inVideoCall, setInVideoCall] = useState(autoStartVideoCall);
+  const [localCallStream, setLocalCallStream] = useState<MediaStream | null>(initialVideoStream);
+  const [micEnabled, setMicEnabled] = useState(initialMicEnabled);
+  const [camEnabled, setCamEnabled] = useState(initialCamEnabled);
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [remotePeers, setRemotePeers] = useState<VideoTileParticipant[]>([]);
   const [audioLevel, setAudioLevel] = useState(0);
   const [liveInterim, setLiveInterim] = useState('');
 
   // Transcript, editing & sharing state
-  const [speakerInput, setSpeakerInput] = useState('Speaker 1');
+  const [speakerInput, setSpeakerInput] = useState(currentUserName);
   const [captionInput, setCaptionInput] = useState('');
   const [captionLang, setCaptionLang] = useState<LanguageTag>(meeting.language);
   const [showRedacted, setShowRedacted] = useState(meeting.isRedacted);
@@ -85,10 +112,17 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const [shareUrl, setShareUrl] = useState<string | null>(() =>
     meeting.shareToken && typeof window !== 'undefined' ? `${window.location.origin}/?share=${meeting.shareToken}` : null
   );
+  const [inviteUrl, setInviteUrl] = useState<string | null>(() =>
+    meeting.inviteToken && typeof window !== 'undefined' ? `${window.location.origin}/?join=${meeting.inviteToken}` : null
+  );
 
   const wsRef = useRef<WebSocket | null>(null);
+  const selfPeerIdRef = useRef<string>('local');
+  const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const localCallStreamRef = useRef<MediaStream | null>(initialVideoStream);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const tabStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -100,6 +134,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
   meetingRef.current = meeting;
   isRecordingRef.current = isRecording;
+  localCallStreamRef.current = localCallStream;
 
   async function refreshAll() {
     setLoading(true);
@@ -125,16 +160,127 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     }
   }
 
+  function closeAllPeerConnections() {
+    for (const pc of peerConnectionsRef.current.values()) {
+      pc.close();
+    }
+    peerConnectionsRef.current.clear();
+    setRemotePeers([]);
+  }
+
+  function createOrGetPeerConnection(peer: PeerMeta): RTCPeerConnection | null {
+    if (typeof RTCPeerConnection === 'undefined') return null;
+    const existing = peerConnectionsRef.current.get(peer.peerId);
+    if (existing) return existing;
+
+    const pc = new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+    });
+
+    const localStream = localCallStreamRef.current;
+    if (localStream) {
+      for (const track of localStream.getTracks()) {
+        pc.addTrack(track, localStream);
+      }
+    }
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && wsRef.current?.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'rtc.ice_candidate',
+            targetPeerId: peer.peerId,
+            candidate: ev.candidate
+          })
+        );
+      }
+    };
+
+    pc.ontrack = (ev) => {
+      const [stream] = ev.streams;
+      if (!stream) return;
+      setRemotePeers((prev) =>
+        prev.some((p) => p.peerId === peer.peerId)
+          ? prev.map((p) => (p.peerId === peer.peerId ? { ...p, stream } : p))
+          : [
+              ...prev,
+              {
+                peerId: peer.peerId,
+                displayName: peer.displayName,
+                stream,
+                micEnabled: peer.micEnabled,
+                camEnabled: peer.camEnabled,
+                screenSharing: peer.screenSharing
+              }
+            ]
+      );
+    };
+
+    peerConnectionsRef.current.set(peer.peerId, pc);
+    setRemotePeers((prev) =>
+      prev.some((p) => p.peerId === peer.peerId)
+        ? prev
+        : [
+            ...prev,
+            {
+              peerId: peer.peerId,
+              displayName: peer.displayName,
+              stream: null,
+              micEnabled: peer.micEnabled,
+              camEnabled: peer.camEnabled,
+              screenSharing: peer.screenSharing
+            }
+          ]
+    );
+    return pc;
+  }
+
+  async function negotiateWithPeer(peer: PeerMeta) {
+    const pc = createOrGetPeerConnection(peer);
+    if (!pc) return;
+    // Deterministic initiator avoids SDP offer glare
+    if (selfPeerIdRef.current < peer.peerId) {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      wsRef.current?.send(JSON.stringify({ type: 'rtc.offer', targetPeerId: peer.peerId, sdp: offer }));
+    }
+  }
+
+  // Attach local tracks to existing peer connections whenever localCallStream changes
+  useEffect(() => {
+    if (!localCallStream) return;
+    for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+      const senders = pc.getSenders();
+      for (const track of localCallStream.getTracks()) {
+        const match = senders.find((s) => s.track?.kind === track.kind);
+        if (match) {
+          void match.replaceTrack(track);
+        } else {
+          pc.addTrack(track, localCallStream);
+        }
+      }
+      if (selfPeerIdRef.current < peerId && pc.signalingState === 'stable') {
+        void pc.createOffer().then(async (offer) => {
+          await pc.setLocalDescription(offer);
+          wsRef.current?.send(JSON.stringify({ type: 'rtc.offer', targetPeerId: peerId, sdp: offer }));
+        });
+      }
+    }
+  }, [localCallStream]);
+
   useEffect(() => {
     setIsRecording(meeting.status === 'recording');
     setShowRedacted(meeting.isRedacted);
     setShareUrl(
       meeting.shareToken && typeof window !== 'undefined' ? `${window.location.origin}/?share=${meeting.shareToken}` : null
     );
+    setInviteUrl(
+      meeting.inviteToken && typeof window !== 'undefined' ? `${window.location.origin}/?join=${meeting.inviteToken}` : null
+    );
     void refreshAll();
   }, [meeting.id]);
 
-  // Live WebSocket connection with automatic reconnect & missed segment replay
+  // Live WebSocket connection (Transcript + WebRTC Signaling)
   useEffect(() => {
     let closedByEffect = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -157,16 +303,67 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         }
       };
 
-      ws.onmessage = (ev) => {
+      ws.onmessage = async (ev) => {
         try {
           const payload = JSON.parse(ev.data as string);
-          if (payload.type === 'connection.ready' && Array.isArray(payload.segments) && payload.segments.length > 0) {
-            setSegments((prev) => {
-              const existingIds = new Set(prev.map((p) => p.id));
-              const merged = [...prev, ...payload.segments.filter((s: TranscriptSegment) => !existingIds.has(s.id))];
-              lastSeqRef.current = merged.reduce((max, s) => Math.max(max, s.sequence), 0);
-              return merged;
+          if (payload.type === 'connection.ready') {
+            if (payload.selfPeerId) selfPeerIdRef.current = payload.selfPeerId;
+            if (Array.isArray(payload.segments) && payload.segments.length > 0) {
+              setSegments((prev) => {
+                const existingIds = new Set(prev.map((p) => p.id));
+                const merged = [...prev, ...payload.segments.filter((s: TranscriptSegment) => !existingIds.has(s.id))];
+                lastSeqRef.current = merged.reduce((max, s) => Math.max(max, s.sequence), 0);
+                return merged;
+              });
+            }
+            if (Array.isArray(payload.peers)) {
+              for (const peer of payload.peers as PeerMeta[]) {
+                await negotiateWithPeer(peer);
+              }
+            }
+          } else if (payload.type === 'room.peer_joined' && payload.peer) {
+            await negotiateWithPeer(payload.peer as PeerMeta);
+          } else if (payload.type === 'room.peer_left' && payload.peerId) {
+            const pc = peerConnectionsRef.current.get(payload.peerId);
+            pc?.close();
+            peerConnectionsRef.current.delete(payload.peerId);
+            setRemotePeers((prev) => prev.filter((p) => p.peerId !== payload.peerId));
+          } else if (payload.type === 'rtc.offer' && payload.fromPeerId && payload.sdp) {
+            const pc = createOrGetPeerConnection({
+              peerId: payload.fromPeerId,
+              displayName: payload.fromDisplayName ?? 'Participant',
+              micEnabled: true,
+              camEnabled: true
             });
+            if (pc) {
+              await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+              const answer = await pc.createAnswer();
+              await pc.setLocalDescription(answer);
+              ws.send(JSON.stringify({ type: 'rtc.answer', targetPeerId: payload.fromPeerId, sdp: answer }));
+            }
+          } else if (payload.type === 'rtc.answer' && payload.fromPeerId && payload.sdp) {
+            const pc = peerConnectionsRef.current.get(payload.fromPeerId);
+            if (pc) {
+              await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+            }
+          } else if (payload.type === 'rtc.ice_candidate' && payload.fromPeerId && payload.candidate) {
+            const pc = peerConnectionsRef.current.get(payload.fromPeerId);
+            if (pc) {
+              await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
+            }
+          } else if (payload.type === 'rtc.media_state' && payload.peerId) {
+            setRemotePeers((prev) =>
+              prev.map((p) =>
+                p.peerId === payload.peerId
+                  ? {
+                      ...p,
+                      micEnabled: payload.micEnabled ?? p.micEnabled,
+                      camEnabled: payload.camEnabled ?? p.camEnabled,
+                      screenSharing: payload.screenSharing ?? p.screenSharing
+                    }
+                  : p
+              )
+            );
           } else if (payload.type === 'transcript.partial' && payload.text) {
             setLiveInterim(`${payload.speakerLabel ?? 'Speaker 1'}: ${payload.text}`);
           } else if (payload.type === 'transcript.segment' && payload.segment) {
@@ -194,9 +391,23 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     return () => {
       closedByEffect = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      closeAllPeerConnections();
       wsRef.current?.close();
     };
   }, [meeting.id, token]);
+
+  useEffect(() => {
+    if (autoStartVideoCall) {
+      startBrowserSpeechRecognition();
+    }
+    return () => {
+      try {
+        speechRecRef.current?.stop();
+      } catch {
+        // ignore
+      }
+    };
+  }, []);
 
   function startBrowserSpeechRecognition() {
     const win = window as unknown as {
@@ -238,11 +449,11 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       };
       rec.onerror = () => {};
       rec.onend = () => {
-        if (isRecordingRef.current) {
+        if (isRecordingRef.current || inVideoCall) {
           try {
             rec.start();
           } catch {
-            // ignore restart errors
+            // ignore
           }
         }
       };
@@ -262,12 +473,36 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
     try {
       let combinedStream: MediaStream | null = null;
+      const wantVideo = captureMode === 'video_call';
+
       if (navigator.mediaDevices?.getUserMedia) {
         try {
-          const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          mediaStreamRef.current = micStream;
+          let userStream: MediaStream;
+          if (wantVideo) {
+            try {
+              userStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+              setCamEnabled(true);
+            } catch {
+              userStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+              setCamEnabled(false);
+              setStatusNotice('Camera unavailable — started call with microphone audio.');
+            }
+          } else {
+            userStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          }
+
+          mediaStreamRef.current = userStream;
           setMicPermission('granted');
-          combinedStream = micStream;
+          setMicEnabled(true);
+          combinedStream = userStream;
+
+          if (wantVideo) {
+            setLocalCallStream(userStream);
+            setInVideoCall(true);
+            wsRef.current?.send(
+              JSON.stringify({ type: 'rtc.media_state', micEnabled: true, camEnabled: userStream.getVideoTracks().length > 0 })
+            );
+          }
 
           if (captureMode === 'mic_and_tab' && navigator.mediaDevices.getDisplayMedia) {
             try {
@@ -278,7 +513,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                 const mixCtx = new Ctx();
                 audioCtxRef.current = mixCtx;
                 const dest = mixCtx.createMediaStreamDestination();
-                mixCtx.createMediaStreamSource(micStream).connect(dest);
+                mixCtx.createMediaStreamSource(userStream).connect(dest);
                 if (displayStream.getAudioTracks().length > 0) {
                   mixCtx.createMediaStreamSource(displayStream).connect(dest);
                 }
@@ -290,7 +525,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
           }
 
           const MeterCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-          if (MeterCtx && combinedStream) {
+          if (MeterCtx && combinedStream && combinedStream.getAudioTracks().length > 0) {
             const ctx = audioCtxRef.current ?? new MeterCtx();
             audioCtxRef.current = ctx;
             const src = ctx.createMediaStreamSource(combinedStream);
@@ -314,7 +549,11 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
           if (typeof MediaRecorder !== 'undefined' && combinedStream) {
             recordedChunksRef.current = [];
-            const mr = new MediaRecorder(combinedStream);
+            const audioOnlyOrStream =
+              wantVideo && combinedStream.getAudioTracks().length > 0
+                ? new MediaStream(combinedStream.getAudioTracks())
+                : combinedStream;
+            const mr = new MediaRecorder(audioOnlyOrStream);
             mediaRecorderRef.current = mr;
             mr.ondataavailable = (ev) => {
               if (ev.data.size > 0) {
@@ -345,7 +584,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       onMeetingUpdated(res.meeting);
       startBrowserSpeechRecognition();
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : 'Could not start recording');
+      setError(err instanceof ApiClientError ? err.message : 'Could not start capture');
     } finally {
       setBusyAction(null);
     }
@@ -372,8 +611,16 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       }
       mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
+      localCallStream?.getTracks().forEach((t) => t.stop());
+      setLocalCallStream(null);
       tabStreamRef.current?.getTracks().forEach((t) => t.stop());
       tabStreamRef.current = null;
+      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current = null;
+      setInVideoCall(false);
+      setScreenSharing(false);
+      closeAllPeerConnections();
+
       if (audioCtxRef.current) {
         await audioCtxRef.current.close();
         audioCtxRef.current = null;
@@ -394,6 +641,12 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         }
       }
 
+      if (isGuestMode) {
+        setStatusNotice('Left video call.');
+        setBusyAction(null);
+        return;
+      }
+
       const res = await apiRequest<{
         meeting: Meeting;
         recording: RecordingMetadata | null;
@@ -408,11 +661,86 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       if (res.decisions) setDecisions(res.decisions);
       if (res.actionItems) setActions(res.actionItems);
       if (res.summary) {
-        setStatusNotice('Recording stopped — summary, decisions, and action items auto-generated.');
+        setStatusNotice('Call ended — summary, decisions, and action items auto-generated.');
       }
       await refreshAll();
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : 'Could not stop recording');
+      setError(err instanceof ApiClientError ? err.message : 'Could not stop call');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  function toggleMic() {
+    const next = !micEnabled;
+    setMicEnabled(next);
+    localCallStream?.getAudioTracks().forEach((t) => {
+      t.enabled = next;
+    });
+    wsRef.current?.send(JSON.stringify({ type: 'rtc.media_state', micEnabled: next }));
+  }
+
+  function toggleCam() {
+    const next = !camEnabled;
+    setCamEnabled(next);
+    localCallStream?.getVideoTracks().forEach((t) => {
+      t.enabled = next;
+    });
+    wsRef.current?.send(JSON.stringify({ type: 'rtc.media_state', camEnabled: next }));
+  }
+
+  async function toggleScreenShare() {
+    if (screenSharing) {
+      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current = null;
+      setScreenSharing(false);
+      const camTrack = localCallStream?.getVideoTracks()[0];
+      if (camTrack) {
+        for (const pc of peerConnectionsRef.current.values()) {
+          const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+          if (sender) void sender.replaceTrack(camTrack);
+        }
+      }
+      wsRef.current?.send(JSON.stringify({ type: 'rtc.media_state', screenSharing: false }));
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getDisplayMedia) return;
+    try {
+      const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+      screenStreamRef.current = screenStream;
+      const screenTrack = screenStream.getVideoTracks()[0];
+      setScreenSharing(true);
+      for (const pc of peerConnectionsRef.current.values()) {
+        const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+        if (sender) {
+          void sender.replaceTrack(screenTrack);
+        } else {
+          pc.addTrack(screenTrack, screenStream);
+        }
+      }
+      screenTrack.onended = () => {
+        void toggleScreenShare();
+      };
+      wsRef.current?.send(JSON.stringify({ type: 'rtc.media_state', screenSharing: true }));
+    } catch {
+      // cancelled
+    }
+  }
+
+  async function handleInviteLink() {
+    setBusyAction('invite');
+    try {
+      const res = await apiRequest<{ inviteToken: string }>(`/api/v1/meetings/${meeting.id}/invite`, { method: 'POST', token });
+      const url = `${window.location.origin}/?join=${res.inviteToken}`;
+      setInviteUrl(url);
+      onMeetingUpdated({ ...meeting, inviteToken: res.inviteToken });
+      if (navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(url).catch(() => {});
+      }
+      setStatusNotice('Video call invite link ready — share with participants to join face-to-face.');
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'Failed to generate video invite link');
     } finally {
       setBusyAction(null);
     }
@@ -621,6 +949,18 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   }
 
   const highlightedSegments = segments.filter((s) => s.isHighlighted);
+  const allVideoParticipants: VideoTileParticipant[] = [
+    {
+      peerId: 'local',
+      displayName: currentUserName,
+      stream: screenStreamRef.current ?? localCallStream,
+      isLocal: true,
+      micEnabled,
+      camEnabled: camEnabled || screenSharing,
+      screenSharing
+    },
+    ...remotePeers
+  ];
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
@@ -642,20 +982,21 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
           }}
         >
           <div className="vx-card" style={{ maxWidth: 480, width: '100%' }}>
-            <h3 style={{ marginTop: 0 }}>Recording & Privacy Consent</h3>
+            <h3 style={{ marginTop: 0 }}>Recording & Camera Privacy Consent</h3>
             <p style={{ fontSize: 13.5, color: 'var(--vx-text-secondary)', lineHeight: 1.5 }}>
-              VINXA LIVE will show a visible recording indicator while capturing audio, stream live transcription,
+              VINXA LIVE will show a visible recording indicator while capturing audio/video, stream live transcription,
               scan for sensitive Indian PII, and let you permanently delete the recording and transcript at any time.
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 14 }}>
               <label style={{ fontSize: 13, display: 'flex', gap: 8, alignItems: 'center' }}>
-                <span>Capture Source:</span>
+                <span>Capture Mode:</span>
                 <select
                   aria-label="Audio Capture Source"
                   className="vx-select"
                   value={captureMode}
-                  onChange={(e) => setCaptureMode(e.target.value as 'mic' | 'mic_and_tab')}
+                  onChange={(e) => setCaptureMode(e.target.value as 'mic' | 'mic_and_tab' | 'video_call')}
                 >
+                  <option value="video_call">Face-to-Face Video Call (Camera + Mic)</option>
                   <option value="mic">Microphone Only</option>
                   <option value="mic_and_tab">Microphone + Shared Browser Tab Audio</option>
                 </select>
@@ -691,8 +1032,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <h2 style={{ margin: 0, fontSize: 20 }}>{meeting.title}</h2>
-            <span className={`vx-badge ${isRecording ? 'vx-badge-live' : 'vx-badge-success'}`}>
-              {isRecording ? 'LIVE RECORDING' : meeting.status.toUpperCase()}
+            <span className={`vx-badge ${isRecording || inVideoCall ? 'vx-badge-live' : 'vx-badge-success'}`}>
+              {inVideoCall ? 'LIVE VIDEO CALL' : isRecording ? 'LIVE RECORDING' : meeting.status.toUpperCase()}
             </span>
             <span className="vx-badge">{formatLanguageLabel(meeting.language)}</span>
             <span className="vx-badge">WS: {wsState}</span>
@@ -704,15 +1045,31 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         </div>
 
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {!isRecording ? (
-            <button
-              type="button"
-              className="vx-btn vx-btn-primary"
-              disabled={busyAction !== null}
-              onClick={() => setConsentOpen(true)}
-            >
-              {busyAction === 'start-rec' ? 'Starting...' : 'Start Recording'}
-            </button>
+          {!isRecording && !inVideoCall ? (
+            <>
+              <button
+                type="button"
+                className="vx-btn vx-btn-primary"
+                disabled={busyAction !== null}
+                onClick={() => {
+                  setCaptureMode('video_call');
+                  setConsentOpen(true);
+                }}
+              >
+                Start Video Call
+              </button>
+              <button
+                type="button"
+                className="vx-btn"
+                disabled={busyAction !== null}
+                onClick={() => {
+                  setCaptureMode('mic');
+                  setConsentOpen(true);
+                }}
+              >
+                Start Recording
+              </button>
+            </>
           ) : (
             <button
               type="button"
@@ -724,51 +1081,102 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
             </button>
           )}
 
+          {!isGuestMode && (
+            <button type="button" className="vx-btn" onClick={() => void handleInviteLink()}>
+              Invite to Video Call
+            </button>
+          )}
+
           <button type="button" className="vx-btn" onClick={() => void handleHighlightLatestOrSegment()}>
             Highlight Moment
           </button>
 
-          <label className="vx-btn" style={{ cursor: 'pointer' }}>
-            Upload WAV
-            <input type="file" accept="audio/wav,.wav,audio/webm" onChange={handleWavUpload} style={{ display: 'none' }} />
-          </label>
+          {!isGuestMode && (
+            <>
+              <label className="vx-btn" style={{ cursor: 'pointer' }}>
+                Upload WAV
+                <input type="file" accept="audio/wav,.wav,audio/webm" onChange={handleWavUpload} style={{ display: 'none' }} />
+              </label>
 
-          <button
-            type="button"
-            className="vx-btn"
-            disabled={busyAction !== null}
-            onClick={() => void handleGenerateIntelligence()}
-          >
-            {busyAction === 'intel' ? 'Generating...' : 'Generate Summary & Extract'}
-          </button>
+              <button
+                type="button"
+                className="vx-btn"
+                disabled={busyAction !== null}
+                onClick={() => void handleGenerateIntelligence()}
+              >
+                {busyAction === 'intel' ? 'Generating...' : 'Generate Summary & Extract'}
+              </button>
 
-          <button type="button" className="vx-btn" onClick={() => void handleShareLink()}>
-            Share Read-Only Link
-          </button>
-          <button type="button" className="vx-btn" onClick={() => void handleExport('markdown')}>
-            Export MD
-          </button>
-          <button type="button" className="vx-btn" onClick={() => void handleExport('pdf')}>
-            Export PDF
-          </button>
-          <button type="button" className="vx-btn" onClick={() => void handleRedactMeeting()}>
-            Redact PII
-          </button>
-          <button type="button" className="vx-btn vx-btn-danger" onClick={() => void handleDeleteMeeting()}>
-            Delete Meeting
-          </button>
+              <button type="button" className="vx-btn" onClick={() => void handleShareLink()}>
+                Share Read-Only Link
+              </button>
+              <button type="button" className="vx-btn" onClick={() => void handleExport('markdown')}>
+                Export MD
+              </button>
+              <button type="button" className="vx-btn" onClick={() => void handleExport('pdf')}>
+                Export PDF
+              </button>
+              <button type="button" className="vx-btn" onClick={() => void handleRedactMeeting()}>
+                Redact PII
+              </button>
+              <button type="button" className="vx-btn vx-btn-danger" onClick={() => void handleDeleteMeeting()}>
+                Delete Meeting
+              </button>
+            </>
+          )}
         </div>
       </div>
 
-      {isRecording && (
+      {/* Zoom-style Face-to-Face Video Stage */}
+      {inVideoCall && (
+        <VideoCallGrid
+          participants={allVideoParticipants}
+          micEnabled={micEnabled}
+          camEnabled={camEnabled}
+          screenSharing={screenSharing}
+          onToggleMic={toggleMic}
+          onToggleCam={toggleCam}
+          onToggleScreen={() => void toggleScreenShare()}
+          onCopyInvite={() => void handleInviteLink()}
+          onEndCall={() => void stopRecording()}
+          isGuest={isGuestMode}
+        />
+      )}
+
+      {(isRecording || inVideoCall) && (
         <div className="vx-banner-info" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <span>
-            Live audio capture active ({captureMode === 'mic_and_tab' ? 'Mic + Tab' : 'Mic'})
+            Live capture active ({inVideoCall ? `Face-to-Face Video · ${allVideoParticipants.length} participant(s)` : captureMode === 'mic_and_tab' ? 'Mic + Tab' : 'Mic'})
             {liveInterim ? ` — Live: "${liveInterim}"` : ' — streaming over WebSocket'}
           </span>
           <div style={{ width: 160, height: 8, background: '#cbd5e1', borderRadius: 99, overflow: 'hidden' }}>
             <div style={{ width: `${audioLevel}%`, height: '100%', background: 'var(--vx-accent-primary)', transition: 'width 0.1s linear' }} />
           </div>
+        </div>
+      )}
+
+      {inviteUrl && (
+        <div className="vx-banner-info" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <span>
+            Video Call Invite Link (No Login Needed):{' '}
+            <a href={inviteUrl} target="_blank" rel="noreferrer" style={{ fontWeight: 700, textDecoration: 'underline' }}>
+              {inviteUrl}
+            </a>
+          </span>
+          {!isGuestMode && (
+            <button
+              type="button"
+              className="vx-btn"
+              onClick={() => {
+                void apiRequest(`/api/v1/meetings/${meeting.id}/invite`, { method: 'DELETE', token }).then(() => {
+                  setInviteUrl(null);
+                  onMeetingUpdated({ ...meeting, inviteToken: null });
+                });
+              }}
+            >
+              Revoke Invite
+            </button>
+          )}
         </div>
       )}
 
@@ -872,7 +1280,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
           <div className="vx-segment-list">
             {segments.length === 0 ? (
               <p style={{ color: 'var(--vx-text-muted)', margin: 0 }}>
-                No transcript segments yet. Start recording, upload a WAV file, or stream a spoken segment above.
+                No transcript segments yet. Start a video call, record audio, upload a WAV file, or stream a spoken segment above.
               </p>
             ) : (
               segments.map((seg) => (
@@ -1010,14 +1418,16 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                       {a.dueDateSourceText ? ` ("${a.dueDateSourceText}")` : ''}
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button type="button" className="vx-btn" onClick={() => void dispatchActionWebhook(a)}>
-                      Send to Jira/Webhook
-                    </button>
-                    <button type="button" className="vx-btn" onClick={() => void toggleActionStatus(a)}>
-                      {a.status === 'done' ? 'Reopen' : 'Mark Done'}
-                    </button>
-                  </div>
+                  {!isGuestMode && (
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button type="button" className="vx-btn" onClick={() => void dispatchActionWebhook(a)}>
+                        Send to Jira/Webhook
+                      </button>
+                      <button type="button" className="vx-btn" onClick={() => void toggleActionStatus(a)}>
+                        {a.status === 'done' ? 'Reopen' : 'Mark Done'}
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))
             )}
@@ -1044,65 +1454,67 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       </div>
 
       {/* Quick Ask EVIA + Export Preview */}
-      <div className="vx-grid-2">
-        <div className="vx-card">
-          <h3 className="vx-card-title">Ask EVIA About This Meeting</h3>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input
-              className="vx-input"
-              value={quickQuestion}
-              onChange={(e) => setQuickQuestion(e.target.value)}
-              placeholder="e.g., What deadline was decided for the report?"
-            />
-            <button
-              type="button"
-              className="vx-btn vx-btn-primary"
-              onClick={() => {
-                if (quickQuestion.trim()) {
-                  onAskEviaAboutMeeting(meeting.id, quickQuestion.trim());
-                }
-              }}
-            >
-              Ask EVIA
-            </button>
-          </div>
-        </div>
-
-        <div className="vx-card">
-          <div className="vx-card-title">
-            <span>Export Result</span>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button type="button" className="vx-btn" onClick={() => void handleExport('markdown')}>MD</button>
-              <button type="button" className="vx-btn" onClick={() => void handleExport('pdf')}>PDF</button>
-              <button type="button" className="vx-btn" onClick={() => void handleExport('json')}>JSON</button>
-              <button type="button" className="vx-btn" onClick={() => void handleExport('txt')}>TXT</button>
-            </div>
-          </div>
-          {exportedOutput ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <pre style={{ margin: 0, maxHeight: 160, overflow: 'auto', fontSize: 12, background: 'var(--vx-bg-elevated)', padding: 10, borderRadius: 8 }}>
-                {exportedOutput.content}
-              </pre>
+      {!isGuestMode && (
+        <div className="vx-grid-2">
+          <div className="vx-card">
+            <h3 className="vx-card-title">Ask EVIA About This Meeting</h3>
+            <div style={{ display: 'flex', gap: 8 }}>
+              <input
+                className="vx-input"
+                value={quickQuestion}
+                onChange={(e) => setQuickQuestion(e.target.value)}
+                placeholder="e.g., What deadline was decided for the report?"
+              />
               <button
                 type="button"
                 className="vx-btn vx-btn-primary"
-                onClick={() =>
-                  triggerFileDownload(
-                    exportedOutput.filename,
-                    exportedOutput.contentBase64 ?? exportedOutput.content,
-                    exportedOutput.contentType,
-                    Boolean(exportedOutput.contentBase64)
-                  )
-                }
+                onClick={() => {
+                  if (quickQuestion.trim()) {
+                    onAskEviaAboutMeeting(meeting.id, quickQuestion.trim());
+                  }
+                }}
               >
-                Download {exportedOutput.filename}
+                Ask EVIA
               </button>
             </div>
-          ) : (
-            <p style={{ margin: 0, fontSize: 13, color: 'var(--vx-text-muted)' }}>Choose MD, PDF, JSON, or TXT to preview and download.</p>
-          )}
+          </div>
+
+          <div className="vx-card">
+            <div className="vx-card-title">
+              <span>Export Result</span>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button type="button" className="vx-btn" onClick={() => void handleExport('markdown')}>MD</button>
+                <button type="button" className="vx-btn" onClick={() => void handleExport('pdf')}>PDF</button>
+                <button type="button" className="vx-btn" onClick={() => void handleExport('json')}>JSON</button>
+                <button type="button" className="vx-btn" onClick={() => void handleExport('txt')}>TXT</button>
+              </div>
+            </div>
+            {exportedOutput ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <pre style={{ margin: 0, maxHeight: 160, overflow: 'auto', fontSize: 12, background: 'var(--vx-bg-elevated)', padding: 10, borderRadius: 8 }}>
+                  {exportedOutput.content}
+                </pre>
+                <button
+                  type="button"
+                  className="vx-btn vx-btn-primary"
+                  onClick={() =>
+                    triggerFileDownload(
+                      exportedOutput.filename,
+                      exportedOutput.contentBase64 ?? exportedOutput.content,
+                      exportedOutput.contentType,
+                      Boolean(exportedOutput.contentBase64)
+                    )
+                  }
+                >
+                  Download {exportedOutput.filename}
+                </button>
+              </div>
+            ) : (
+              <p style={{ margin: 0, fontSize: 13, color: 'var(--vx-text-muted)' }}>Choose MD, PDF, JSON, or TXT to preview and download.</p>
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };
