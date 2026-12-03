@@ -154,6 +154,14 @@ async function main() {
     await videoGuestPage.getByRole('button', { name: 'Join Video Call' }).click();
     await videoGuestPage.getByLabel('Live Video Call Stage').waitFor({ timeout: 10000 });
     await page.getByText('Rohan', { exact: false }).first().waitFor({ timeout: 10000 });
+    // Verify remote WebRTC video tile actually receives live video track
+    await page.waitForFunction(() => {
+      const tiles = Array.from(document.querySelectorAll('[data-testid^="video-tile-"]'));
+      const remoteTile = tiles.find((el) => el.getAttribute('data-testid') !== 'video-tile-local');
+      if (!remoteTile) return false;
+      const v = remoteTile.querySelector('video');
+      return Boolean(v && v.srcObject && v.srcObject.getVideoTracks().length > 0);
+    }, { timeout: 10000 });
     await videoGuestContext.close();
 
     // Step 6: Stream live transcript updates over WebSocket, highlight moment, & upload real 2-speaker WAV fixture
