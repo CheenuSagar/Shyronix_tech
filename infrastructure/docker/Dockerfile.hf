@@ -1,0 +1,21 @@
+FROM node:24-alpine
+WORKDIR /app
+
+COPY package.json tsconfig.base.json ./
+COPY packages ./packages
+COPY apps/web ./apps/web
+COPY apps/desktop/package.json ./apps/desktop/package.json
+COPY backend ./backend
+
+RUN npm install --no-audit --no-fund && npm run build
+
+ENV NODE_ENV=production
+ENV HOST=0.0.0.0
+ENV PORT=7860
+ENV SERVE_STATIC_WEB=true
+ENV DATABASE_PATH=/tmp/vinxa-live.db
+ENV FRONTEND_ORIGIN=*
+
+EXPOSE 7860
+
+CMD ["sh", "-c", "node backend/scripts/seed-demo.ts && node backend/app/server.ts"]
