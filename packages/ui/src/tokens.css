@@ -1,0 +1,35 @@
+/* VINXA LIVE Design System Tokens (Light Theme) */
+:root {
+  --vx-bg-canvas: #f4f7fb;
+  --vx-bg-surface: #ffffff;
+  --vx-bg-elevated: #f8fafc;
+  --vx-bg-hover: #eef2f7;
+  --vx-border-subtle: #e2e8f0;
+  --vx-border-strong: #cbd5e1;
+
+  --vx-text-primary: #0f172a;
+  --vx-text-secondary: #475569;
+  --vx-text-muted: #64748b;
+
+  --vx-accent-primary: #0284c7;
+  --vx-accent-secondary: #4f46e5;
+  --vx-accent-soft: rgba(2, 132, 199, 0.1);
+
+  --vx-status-live: #dc2626;
+  --vx-status-live-soft: #fef2f2;
+  --vx-status-success: #059669;
+  --vx-status-success-soft: #ecfdf5;
+  --vx-status-warning: #d97706;
+  --vx-status-warning-soft: #fffbeb;
+
+  --vx-font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --vx-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --vx-radius-sm: 6px;
+  --vx-radius-md: 10px;
+  --vx-radius-lg: 14px;
+  --vx-radius-pill: 999px;
+
+  --vx-shadow-card: 0 1px 3px rgba(15, 23, 42, 0.06), 0 6px 16px rgba(15, 23, 42, 0.04);
+  --vx-shadow-glow: 0 0 0 1px rgba(2, 132, 199, 0.14), 0 12px 28px rgba(15, 23, 42, 0.08);
+}
