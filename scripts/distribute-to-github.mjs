@@ -119,22 +119,33 @@ function partitionFiles() {
 }
 
 async function ghApi(target, endpoint, token, opts = {}) {
-  const res = await fetch(`https://api.github.com/repos/${target.owner}/${target.repo}${endpoint}`, {
-    method: opts.method ?? 'GET',
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${token}`,
-      'X-GitHub-Api-Version': '2022-11-28',
-      ...(opts.body ? { 'Content-Type': 'application/json' } : {})
-    },
-    ...(opts.body ? { body: JSON.stringify(opts.body) } : {})
-  });
-  const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
-  if (!res.ok) {
-    throw new Error(`GitHub API ${opts.method ?? 'GET'} ${endpoint} failed (${res.status}): ${JSON.stringify(data)}`);
+  let lastErr;
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${target.owner}/${target.repo}${endpoint}`, {
+        method: opts.method ?? 'GET',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          ...(opts.body ? { 'Content-Type': 'application/json' } : {})
+        },
+        ...(opts.body ? { body: JSON.stringify(opts.body) } : {})
+      });
+      const text = await res.text();
+      const data = text ? JSON.parse(text) : null;
+      if (!res.ok) {
+        throw new Error(`GitHub API ${opts.method ?? 'GET'} ${endpoint} failed (${res.status}): ${JSON.stringify(data)}`);
+      }
+      return data;
+    } catch (err) {
+      lastErr = err;
+      const isHttpError = err instanceof Error && err.message.startsWith('GitHub API ');
+      if (isHttpError || attempt === 4) throw err;
+      await new Promise((r) => setTimeout(r, attempt * 600));
+    }
   }
-  return data;
+  throw lastErr;
 }
 
 async function ensureMainInitialized(target, token) {
