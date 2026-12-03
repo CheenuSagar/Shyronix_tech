@@ -25,6 +25,7 @@ export interface AppConfig {
   defaultRetentionDays: number;
   enableAutoRedaction: boolean;
   recordingsDir: string;
+  serveStaticWeb: boolean;
 }
 
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -52,6 +53,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     geminiApiKey: overrides.geminiApiKey ?? process.env.GEMINI_API_KEY ?? '',
     defaultRetentionDays: overrides.defaultRetentionDays ?? Number(process.env.DEFAULT_RETENTION_DAYS ?? 90),
     enableAutoRedaction: overrides.enableAutoRedaction ?? (process.env.ENABLE_AUTO_REDACTION ?? 'true') === 'true',
-    recordingsDir
+    recordingsDir,
+    serveStaticWeb: overrides.serveStaticWeb ?? (process.env.SERVE_STATIC_WEB ?? 'false') === 'true'
   };
 }

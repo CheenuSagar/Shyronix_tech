@@ -1,7 +1,9 @@
+import fs from 'node:fs';
 import type http from 'node:http';
 import crypto from 'node:crypto';
+import path from 'node:path';
 import type { OrgRole } from '../../../packages/shared-types/src/index.ts';
-import type { AppConfig } from '../core/config.ts';
+import { REPO_ROOT, type AppConfig } from '../core/config.ts';
 import { ApiError, formatErrorEnvelope } from '../core/errors.ts';
 import type { StructuredLogger } from '../core/logger.ts';
 import type { SlidingWindowRateLimiter } from '../core/rateLimiter.ts';
@@ -114,6 +116,11 @@ export class ApiRouter {
     try {
       const matched = this.matchRoute(method, url.pathname);
       if (!matched) {
+        if (this.config.serveStaticWeb && method === 'GET' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/ws/')) {
+          if (this.tryServeStaticWeb(url.pathname, res)) {
+            return;
+          }
+        }
         throw new ApiError(404, 'ROUTE_NOT_FOUND', `No endpoint for ${method} ${url.pathname}`);
       }
 
@@ -237,6 +244,36 @@ export class ApiRouter {
       'Content-Length': Buffer.byteLength(json)
     });
     res.end(json);
+  }
+
+  private tryServeStaticWeb(pathname: string, res: http.ServerResponse): boolean {
+    const distDir = path.join(REPO_ROOT, 'apps', 'web', 'dist');
+    if (!fs.existsSync(distDir)) return false;
+
+    const cleanPath = path.normalize(pathname === '/' ? '/index.html' : pathname).replace(/^(\.\.[/\\])+/, '');
+    let targetPath = path.join(distDir, cleanPath);
+    if (!fs.existsSync(targetPath) || fs.statSync(targetPath).isDirectory()) {
+      targetPath = path.join(distDir, 'index.html');
+    }
+    if (!targetPath.startsWith(distDir) || !fs.existsSync(targetPath)) return false;
+
+    const ext = path.extname(targetPath).toLowerCase();
+    const mimeTypes: Record<string, string> = {
+      '.html': 'text/html; charset=utf-8',
+      '.js': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.png': 'image/png',
+      '.ico': 'image/x-icon'
+    };
+    const data = fs.readFileSync(targetPath);
+    res.writeHead(200, {
+      'Content-Type': mimeTypes[ext] ?? 'application/octet-stream',
+      'Content-Length': data.length
+    });
+    res.end(data);
+    return true;
   }
 }
 
