@@ -39,7 +39,8 @@ export class MeetingService {
     let sql = `SELECT id, org_id as orgId, project_id as projectId, title, agenda, status, language,
                       created_by as createdBy, participants_json as participantsJson,
                       started_at as startedAt, ended_at as endedAt, duration_ms as durationMs,
-                      is_redacted as isRedacted, share_token as shareToken, created_at as createdAt, updated_at as updatedAt
+                      is_redacted as isRedacted, share_token as shareToken, invite_token as inviteToken,
+                      created_at as createdAt, updated_at as updatedAt
                FROM meetings WHERE org_id = ?`;
     const params: Array<string | number> = [orgId];
 
@@ -73,6 +74,7 @@ export class MeetingService {
       durationMs: r.durationMs,
       isRedacted: Boolean(r.isRedacted),
       shareToken: r.shareToken ?? null,
+      inviteToken: r.inviteToken ?? null,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt
     }));
@@ -84,7 +86,8 @@ export class MeetingService {
         `SELECT id, org_id as orgId, project_id as projectId, title, agenda, status, language,
                 created_by as createdBy, participants_json as participantsJson,
                 started_at as startedAt, ended_at as endedAt, duration_ms as durationMs,
-                is_redacted as isRedacted, share_token as shareToken, created_at as createdAt, updated_at as updatedAt
+                is_redacted as isRedacted, share_token as shareToken, invite_token as inviteToken,
+                created_at as createdAt, updated_at as updatedAt
          FROM meetings WHERE id = ?`
       )
       .get(meetingId) as
@@ -111,9 +114,66 @@ export class MeetingService {
       durationMs: r.durationMs,
       isRedacted: Boolean(r.isRedacted),
       shareToken: r.shareToken ?? null,
+      inviteToken: r.inviteToken ?? null,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt
     };
+  }
+
+  enableInviteLink(orgId: string, meetingId: string, userId: string, userEmail: string): { inviteToken: string } {
+    const meeting = this.getMeeting(orgId, meetingId);
+    const token = meeting.inviteToken ?? generateId('inv');
+    if (!meeting.inviteToken) {
+      this.db
+        .prepare('UPDATE meetings SET invite_token = ?, updated_at = ? WHERE id = ? AND org_id = ?')
+        .run(token, new Date().toISOString(), meetingId, orgId);
+      this.audit.record({
+        orgId,
+        actorUserId: userId,
+        actorEmail: userEmail,
+        action: 'meeting.invite_enabled',
+        resourceType: 'meeting',
+        resourceId: meetingId
+      });
+    }
+    return { inviteToken: token };
+  }
+
+  revokeInviteLink(orgId: string, meetingId: string, userId: string, userEmail: string): void {
+    this.getMeeting(orgId, meetingId);
+    this.db
+      .prepare('UPDATE meetings SET invite_token = NULL, updated_at = ? WHERE id = ? AND org_id = ?')
+      .run(new Date().toISOString(), meetingId, orgId);
+    this.audit.record({
+      orgId,
+      actorUserId: userId,
+      actorEmail: userEmail,
+      action: 'meeting.invite_revoked',
+      resourceType: 'meeting',
+      resourceId: meetingId
+    });
+  }
+
+  getMeetingByInviteToken(inviteToken: string): {
+    id: string;
+    orgId: string;
+    title: string;
+    agenda: string;
+    language: LanguageTag;
+    status: Meeting['status'];
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT id, org_id as orgId, title, agenda, language, status
+         FROM meetings WHERE invite_token = ?`
+      )
+      .get(inviteToken) as
+      | { id: string; orgId: string; title: string; agenda: string; language: LanguageTag; status: Meeting['status'] }
+      | undefined;
+    if (!row) {
+      throw new ApiError(404, 'INVITE_NOT_FOUND', 'Video call invite link is invalid or has been revoked');
+    }
+    return row;
   }
 
   enableShareLink(orgId: string, meetingId: string, userId: string, userEmail: string): { shareToken: string } {
