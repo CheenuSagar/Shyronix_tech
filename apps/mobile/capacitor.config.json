@@ -1,0 +1,14 @@
+{
+  "appId": "in.vinxa.live",
+  "appName": "VINXA LIVE",
+  "webDir": "../web/dist",
+  "server": {
+    "androidScheme": "https",
+    "cleartext": false
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": true
+  }
+}
