@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import type { AppConfig } from '../core/config.ts';
 import { ApiError } from '../core/errors.ts';
@@ -63,6 +64,19 @@ export function registerAllRoutes(deps: {
     const refreshToken = optionalString(body, 'refreshToken', 2000);
     authService.logout(refreshToken);
     return { loggedOut: true };
+  }, { auth: false });
+
+  router.register('POST', '/api/v1/auth/instant', async ({ readJson, ipAddress }) => {
+    const body = requireObject(await readJson());
+    const fullName = optionalString(body, 'fullName', 80) ?? 'Host';
+    const rand = crypto.randomUUID().replaceAll('-', '').slice(0, 10);
+    return authService.register({
+      email: `instant-${rand}@vinxa.local`,
+      password: `Inst!${rand}2026`,
+      fullName,
+      organizationName: `${fullName}'s Instant Room`,
+      ipAddress
+    });
   }, { auth: false });
 
   router.register('GET', '/api/v1/auth/me', ({ actor }) => ({
@@ -208,6 +222,37 @@ export function registerAllRoutes(deps: {
   });
   router.register('GET', '/api/v1/public/share/:shareToken', ({ params }) => {
     return meetingService.getPublicSharedMeeting(params.shareToken);
+  }, { auth: false });
+  router.register('POST', '/api/v1/meetings/:id/invite', ({ actor, params }) => {
+    assertPermission(actor!.role, 'meeting:write');
+    return meetingService.enableInviteLink(actor!.orgId, params.id, actor!.userId, actor!.email);
+  });
+  router.register('DELETE', '/api/v1/meetings/:id/invite', ({ actor, params }) => {
+    assertPermission(actor!.role, 'meeting:write');
+    meetingService.revokeInviteLink(actor!.orgId, params.id, actor!.userId, actor!.email);
+    return { revoked: true };
+  });
+  router.register('GET', '/api/v1/public/join/:inviteToken', ({ params }) => {
+    const info = meetingService.getMeetingByInviteToken(params.inviteToken);
+    return {
+      meetingId: info.id,
+      title: info.title,
+      agenda: info.agenda,
+      language: info.language,
+      status: info.status
+    };
+  }, { auth: false });
+  router.register('POST', '/api/v1/public/join/:inviteToken', async ({ params, readJson }) => {
+    const body = requireObject(await readJson());
+    const displayName = requireString(body, 'displayName', { min: 1, max: 60 });
+    const info = meetingService.getMeetingByInviteToken(params.inviteToken);
+    const guestSession = authService.issueGuestMeetingToken({
+      orgId: info.orgId,
+      meetingId: info.id,
+      displayName
+    });
+    const meeting = meetingService.getMeeting(info.orgId, info.id);
+    return { ...guestSession, meeting };
   }, { auth: false });
 
   // --- Recordings ---

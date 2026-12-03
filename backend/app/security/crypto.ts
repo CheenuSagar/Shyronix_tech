@@ -5,6 +5,8 @@ export interface TokenPayload {
   orgId: string;
   role: string;
   email: string;
+  displayName?: string;
+  scopedMeetingId?: string;
   type: 'access' | 'refresh';
   iat: number;
   exp: number;
