@@ -119,7 +119,11 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const wsRef = useRef<WebSocket | null>(null);
   const selfPeerIdRef = useRef<string>('local');
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const localCallStreamRef = useRef<MediaStream | null>(initialVideoStream);
+  const micEnabledRef = useRef<boolean>(initialMicEnabled);
+  const camEnabledRef = useRef<boolean>(initialCamEnabled);
+  const screenSharingRef = useRef<boolean>(false);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const tabStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
@@ -135,6 +139,9 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   meetingRef.current = meeting;
   isRecordingRef.current = isRecording;
   localCallStreamRef.current = localCallStream;
+  micEnabledRef.current = micEnabled;
+  camEnabledRef.current = camEnabled;
+  screenSharingRef.current = screenSharing;
 
   async function refreshAll() {
     setLoading(true);
@@ -165,7 +172,17 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       pc.close();
     }
     peerConnectionsRef.current.clear();
+    pendingIceRef.current.clear();
     setRemotePeers([]);
+  }
+
+  async function flushPendingIce(peerId: string, pc: RTCPeerConnection) {
+    const queued = pendingIceRef.current.get(peerId);
+    if (!queued || queued.length === 0) return;
+    pendingIceRef.current.delete(peerId);
+    for (const cand of queued) {
+      await pc.addIceCandidate(new RTCIceCandidate(cand)).catch(() => {});
+    }
   }
 
   function createOrGetPeerConnection(peer: PeerMeta): RTCPeerConnection | null {
@@ -174,7 +191,10 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     if (existing) return existing;
 
     const pc = new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' }
+      ]
     });
 
     const localStream = localCallStreamRef.current;
@@ -197,19 +217,25 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     };
 
     pc.ontrack = (ev) => {
-      const [stream] = ev.streams;
-      if (!stream) return;
+      const incoming = ev.streams?.[0] ?? new MediaStream([ev.track]);
+      // Clone track list into a fresh MediaStream so React detects stream update reliably
+      const remoteStream = new MediaStream(incoming.getTracks());
+      const hasVideoTrack = remoteStream.getVideoTracks().length > 0 || ev.track.kind === 'video';
       setRemotePeers((prev) =>
         prev.some((p) => p.peerId === peer.peerId)
-          ? prev.map((p) => (p.peerId === peer.peerId ? { ...p, stream } : p))
+          ? prev.map((p) =>
+              p.peerId === peer.peerId
+                ? { ...p, stream: remoteStream, camEnabled: hasVideoTrack ? true : p.camEnabled }
+                : p
+            )
           : [
               ...prev,
               {
                 peerId: peer.peerId,
                 displayName: peer.displayName,
-                stream,
+                stream: remoteStream,
                 micEnabled: peer.micEnabled,
-                camEnabled: peer.camEnabled,
+                camEnabled: hasVideoTrack ? true : peer.camEnabled,
                 screenSharing: peer.screenSharing
               }
             ]
@@ -235,35 +261,51 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     return pc;
   }
 
+  async function sendOfferToPeer(peerId: string, pc: RTCPeerConnection) {
+    if (pc.signalingState !== 'stable') return;
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    wsRef.current?.send(JSON.stringify({ type: 'rtc.offer', targetPeerId: peerId, sdp: offer }));
+  }
+
   async function negotiateWithPeer(peer: PeerMeta) {
     const pc = createOrGetPeerConnection(peer);
     if (!pc) return;
-    // Deterministic initiator avoids SDP offer glare
+    // Deterministic initiator avoids initial SDP offer glare
     if (selfPeerIdRef.current < peer.peerId) {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      wsRef.current?.send(JSON.stringify({ type: 'rtc.offer', targetPeerId: peer.peerId, sdp: offer }));
+      await sendOfferToPeer(peer.peerId, pc);
     }
   }
 
-  // Attach local tracks to existing peer connections whenever localCallStream changes
+  // Attach local tracks & renegotiate with ALL peers whenever localCallStream starts/updates
   useEffect(() => {
     if (!localCallStream) return;
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'rtc.media_state',
+          micEnabled: micEnabledRef.current,
+          camEnabled: localCallStream.getVideoTracks().length > 0 && camEnabledRef.current,
+          screenSharing: screenSharingRef.current
+        })
+      );
+    }
     for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
       const senders = pc.getSenders();
+      let tracksChanged = false;
       for (const track of localCallStream.getTracks()) {
         const match = senders.find((s) => s.track?.kind === track.kind);
         if (match) {
-          void match.replaceTrack(track);
+          if (match.track !== track) {
+            void match.replaceTrack(track);
+          }
         } else {
           pc.addTrack(track, localCallStream);
+          tracksChanged = true;
         }
       }
-      if (selfPeerIdRef.current < peerId && pc.signalingState === 'stable') {
-        void pc.createOffer().then(async (offer) => {
-          await pc.setLocalDescription(offer);
-          wsRef.current?.send(JSON.stringify({ type: 'rtc.offer', targetPeerId: peerId, sdp: offer }));
-        });
+      if (tracksChanged && pc.signalingState === 'stable') {
+        void sendOfferToPeer(peerId, pc);
       }
     }
   }, [localCallStream]);
@@ -321,12 +363,33 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
                 await negotiateWithPeer(peer);
               }
             }
+            if (localCallStreamRef.current) {
+              ws.send(
+                JSON.stringify({
+                  type: 'rtc.media_state',
+                  micEnabled: micEnabledRef.current,
+                  camEnabled: localCallStreamRef.current.getVideoTracks().length > 0 && camEnabledRef.current,
+                  screenSharing: screenSharingRef.current
+                })
+              );
+            }
           } else if (payload.type === 'room.peer_joined' && payload.peer) {
             await negotiateWithPeer(payload.peer as PeerMeta);
+            if (localCallStreamRef.current) {
+              ws.send(
+                JSON.stringify({
+                  type: 'rtc.media_state',
+                  micEnabled: micEnabledRef.current,
+                  camEnabled: localCallStreamRef.current.getVideoTracks().length > 0 && camEnabledRef.current,
+                  screenSharing: screenSharingRef.current
+                })
+              );
+            }
           } else if (payload.type === 'room.peer_left' && payload.peerId) {
             const pc = peerConnectionsRef.current.get(payload.peerId);
             pc?.close();
             peerConnectionsRef.current.delete(payload.peerId);
+            pendingIceRef.current.delete(payload.peerId);
             setRemotePeers((prev) => prev.filter((p) => p.peerId !== payload.peerId));
           } else if (payload.type === 'rtc.offer' && payload.fromPeerId && payload.sdp) {
             const pc = createOrGetPeerConnection({
@@ -336,20 +399,31 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
               camEnabled: true
             });
             if (pc) {
+              if (pc.signalingState !== 'stable') {
+                await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+              }
               await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+              await flushPendingIce(payload.fromPeerId, pc);
               const answer = await pc.createAnswer();
               await pc.setLocalDescription(answer);
               ws.send(JSON.stringify({ type: 'rtc.answer', targetPeerId: payload.fromPeerId, sdp: answer }));
             }
           } else if (payload.type === 'rtc.answer' && payload.fromPeerId && payload.sdp) {
             const pc = peerConnectionsRef.current.get(payload.fromPeerId);
-            if (pc) {
+            if (pc && pc.signalingState === 'have-local-offer') {
               await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+              await flushPendingIce(payload.fromPeerId, pc);
             }
           } else if (payload.type === 'rtc.ice_candidate' && payload.fromPeerId && payload.candidate) {
             const pc = peerConnectionsRef.current.get(payload.fromPeerId);
             if (pc) {
-              await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
+              if (pc.remoteDescription) {
+                await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
+              } else {
+                const q = pendingIceRef.current.get(payload.fromPeerId) ?? [];
+                q.push(payload.candidate);
+                pendingIceRef.current.set(payload.fromPeerId, q);
+              }
             }
           } else if (payload.type === 'rtc.media_state' && payload.peerId) {
             setRemotePeers((prev) =>
