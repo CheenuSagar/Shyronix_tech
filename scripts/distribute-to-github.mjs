@@ -64,7 +64,7 @@ const BRANCH_RULES = [
   {
     branch: 'Khushi-Kumari',
     title: 'feat(web): Light theme Command Centre, Consent, Tab Audio, Live STT, Highlights, EVIA & Public Share UI',
-    match: (rel) => rel.startsWith('packages/ui/') || rel.startsWith('apps/web/')
+    match: (rel) => rel.startsWith('packages/ui/') || rel.startsWith('apps/web/') || rel.startsWith('apps/mobile/')
   },
   {
     branch: 'Sadique',
@@ -74,15 +74,20 @@ const BRANCH_RULES = [
       rel.startsWith('apps/desktop/') ||
       rel.startsWith('infrastructure/') ||
       rel.startsWith('scripts/') ||
-      rel.startsWith('docs/')
+      rel.startsWith('docs/') ||
+      rel.startsWith('.github/')
   }
 ];
 
 function collectFiles(dir, base = dir) {
   const out = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (['node_modules', 'data', 'dist', '.git', 'target'].includes(entry.name)) continue;
-    if (entry.name === '.env') continue;
+    if (['node_modules', 'data', 'dist', '.git', 'target', '.gradle', 'build', 'release', 'captures'].includes(entry.name)) {
+      continue;
+    }
+    if (entry.name === '.env' || entry.name === 'local.properties' || entry.name.endsWith('.apk') || entry.name.endsWith('.aab')) {
+      continue;
+    }
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       out.push(...collectFiles(full, base));
