@@ -1,0 +1,41 @@
+{
+  "name": "vinxa-live",
+  "version": "1.0.0",
+  "private": true,
+  "description": "VINXA LIVE — India-first AI Meeting Intelligence & Command Centre",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "backend",
+    "apps/web",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev:backend": "node --watch backend/app/server.ts",
+    "dev:web": "npm --workspace=@vinxa/web run dev",
+    "build": "npm --workspace=@vinxa/shared-types run build && npm --workspace=@vinxa/web run build",
+    "typecheck": "tsc -p tsconfig.base.json --noEmit && npm --workspace=@vinxa/web run typecheck",
+    "lint": "eslint scripts eslint.config.mjs",
+    "test:backend": "node --test backend/tests/*.test.ts",
+    "test:frontend": "node --test apps/web/tests/*.test.ts",
+    "test:e2e": "node scripts/run-e2e.mjs",
+    "test": "npm run test:backend && npm run test:frontend",
+    "seed:demo": "node backend/scripts/seed-demo.ts"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@playwright/test": "^1.60.0",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@types/ws": "^8.18.1",
+    "@vitejs/plugin-react": "^6.0.2",
+    "eslint": "^10.4.0",
+    "jsdom": "^26.1.0",
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6",
+    "typescript": "^5.9.3",
+    "vite": "^8.0.13",
+    "ws": "^8.20.1"
+  }
+}
