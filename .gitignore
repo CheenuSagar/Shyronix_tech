@@ -1,0 +1,7 @@
+node_modules/
+data/
+dist/
+apps/web/dist/
+apps/desktop/src-tauri/target/
+.env
+*.log
