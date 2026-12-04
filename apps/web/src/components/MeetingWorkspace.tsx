@@ -21,16 +21,16 @@ import {
   triggerFileDownload
 } from '../lib/apiClient.ts';
 import {
-  isNativeScreenShareAvailable,
-  startNativeScreenShare,
-  stopNativeScreenShare
-} from '../lib/nativeBridge.ts';
-import {
+  buildLocalMeetingPdfExport,
   buildShareableSummaryText,
   checkNativeSpeechAvailable,
   generateOfflineFallbackIntelligence,
+  isNativeMobileRuntime,
+  isNativeScreenShareAvailable,
   shareNotesNatively,
+  startNativeScreenShare,
   startNativeSpeechCapture,
+  stopNativeScreenShare,
   stopNativeSpeechCapture
 } from '../lib/nativeBridge.ts';
 import { VideoCallGrid, type VideoTileParticipant } from './VideoCallGrid.tsx';
@@ -157,12 +157,14 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const speakerInputRef = useRef<string>(currentUserName);
   const captionLangRef = useRef<LanguageTag>(meeting.language);
   const isRecordingRef = useRef(false);
+  const inVideoCallRef = useRef(autoStartVideoCall);
   const lastSeqRef = useRef<number>(0);
   const meetingRef = useRef<Meeting>(meeting);
   const segmentRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   meetingRef.current = meeting;
   isRecordingRef.current = isRecording;
+  inVideoCallRef.current = inVideoCall;
   localCallStreamRef.current = localCallStream;
   micEnabledRef.current = micEnabled;
   camEnabledRef.current = camEnabled;
@@ -582,6 +584,34 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     };
   }, []);
 
+  async function flushOfflineSegmentsHttp(): Promise<void> {
+    const queue = loadOfflineQueue();
+    const mine = queue.filter((q) => q.meetingId === meetingRef.current.id);
+    if (mine.length === 0) return;
+
+    const remaining = queue.filter((q) => q.meetingId !== meetingRef.current.id);
+    const failed: typeof mine = [];
+    for (const item of mine) {
+      try {
+        const saved = await apiRequest<TranscriptSegment>(`/api/v1/meetings/${meetingRef.current.id}/transcripts`, {
+          method: 'POST',
+          token,
+          body: {
+            speakerLabel: item.speakerLabel,
+            text: item.text,
+            language: captionLangRef.current,
+            source: 'offline_sync'
+          }
+        });
+        lastSeqRef.current = Math.max(lastSeqRef.current, saved.sequence);
+        setSegments((prev) => (prev.some((s) => s.id === saved.id) ? prev : [...prev.filter((s) => s.id !== item.id), saved]));
+      } catch {
+        failed.push(item);
+      }
+    }
+    saveOfflineQueue([...remaining, ...failed]);
+  }
+
   function commitLiveSpokenText(rawText: string) {
     const text = rawText.trim();
     if (!text) return;
@@ -620,13 +650,32 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       createdAt: new Date().toISOString()
     };
     setSegments((prev) => [...prev, optimisticSeg]);
-    enqueueOfflineSegment({
-      id: localId,
-      meetingId: meetingRef.current.id,
-      speakerLabel: speaker,
-      text,
-      createdAt: optimisticSeg.createdAt
-    });
+
+    void apiRequest<TranscriptSegment>(`/api/v1/meetings/${meetingRef.current.id}/transcripts`, {
+      method: 'POST',
+      token,
+      body: {
+        speakerLabel: speaker,
+        text,
+        startMs: elapsedMs,
+        endMs: elapsedMs + 2000,
+        language: lang,
+        source: 'live_ws'
+      }
+    })
+      .then((saved) => {
+        lastSeqRef.current = Math.max(lastSeqRef.current, saved.sequence);
+        setSegments((prev) => prev.map((s) => (s.id === localId ? saved : s)));
+      })
+      .catch(() => {
+        enqueueOfflineSegment({
+          id: localId,
+          meetingId: meetingRef.current.id,
+          speakerLabel: speaker,
+          text,
+          createdAt: optimisticSeg.createdAt
+        });
+      });
   }
 
   function startBrowserSpeechRecognition() {
@@ -671,12 +720,16 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       };
       rec.onerror = () => {};
       rec.onend = () => {
-        if (isRecordingRef.current || inVideoCall) {
-          try {
-            rec.start();
-          } catch {
-            // ignore
-          }
+        if (isRecordingRef.current || inVideoCallRef.current) {
+          setTimeout(() => {
+            if (isRecordingRef.current || inVideoCallRef.current) {
+              try {
+                rec.start();
+              } catch {
+                // ignore
+              }
+            }
+          }, 150);
         }
       };
       rec.start();
@@ -754,6 +807,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
           combinedStream = userStream;
 
           if (wantVideo) {
+            inVideoCallRef.current = true;
             setLocalCallStream(userStream);
             setInVideoCall(true);
             wsRef.current?.send(
@@ -843,11 +897,42 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         setStatusNotice('Offline recording started — transcript will sync automatically when network returns.');
       }
 
+      isRecordingRef.current = true;
       setIsRecording(true);
-      if (!useNativeSpeech) {
-        startBrowserSpeechRecognition();
-      } else {
+      const hasBrowserSpeech = Boolean(
+        (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown }).SpeechRecognition ||
+          (window as unknown as { SpeechRecognition?: unknown; webkitSpeechRecognition?: unknown }).webkitSpeechRecognition
+      );
+      if (useNativeSpeech) {
         setStatusNotice('Live phone transcription active (continues even if screen locks).');
+      } else if (hasBrowserSpeech) {
+        startBrowserSpeechRecognition();
+      } else if (wantVideo && (await checkNativeSpeechAvailable())) {
+        try {
+          nativeSpeechCleanupRef.current = await startNativeSpeechCapture(captionLangRef.current, {
+            onPartial: (partialText) => {
+              const speaker = speakerInputRef.current.trim() || 'Speaker 1';
+              setLiveInterim(`${speaker}: ${partialText}`);
+              if (wsRef.current?.readyState === WebSocket.OPEN) {
+                wsRef.current.send(
+                  JSON.stringify({
+                    type: 'transcript.partial',
+                    speakerLabel: speaker,
+                    text: partialText,
+                    language: captionLangRef.current
+                  })
+                );
+              }
+            },
+            onFinal: (finalText) => {
+              setLiveInterim('');
+              commitLiveSpokenText(finalText);
+            },
+            onRms: () => {}
+          });
+        } catch {
+          // Concurrent mic speech unavailable on this device during WebRTC; live note box stays active
+        }
       }
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Could not start capture');
@@ -860,6 +945,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     setBusyAction('stop-rec');
     setError(null);
     setLiveInterim('');
+    isRecordingRef.current = false;
+    inVideoCallRef.current = false;
     try {
       try {
         speechRecRef.current?.stop();
@@ -919,6 +1006,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         return;
       }
 
+      await flushOfflineSegmentsHttp();
+
       try {
         const res = await apiRequest<{
           meeting: Meeting;
@@ -934,7 +1023,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         if (res.decisions) setDecisions(res.decisions);
         if (res.actionItems) setActions(res.actionItems);
         if (res.summary) {
-          setStatusNotice('Recording stopped — summary, decisions, and action items ready to share.');
+          setStatusNotice('Meeting ended — transcript stored, summary ready, and PDF ready to download.');
           setTab('summary');
         }
         await refreshAll();
@@ -983,7 +1072,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     for (const pc of peerConnectionsRef.current.values()) {
       const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
       if (sender) {
-        void sender.replaceTrack(camTrack);
+        void sender.replaceTrack(camTrack).catch(() => {});
       }
     }
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -1098,16 +1187,45 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
           token,
           body: { speakerLabel: speakerInput, text, language: captionLang, source: 'manual' }
         });
-        setSegments((prev) => [...prev, seg]);
+        lastSeqRef.current = Math.max(lastSeqRef.current, seg.sequence);
+        setSegments((prev) => (prev.some((s) => s.id === seg.id) ? prev : [...prev, seg]));
       } catch {
+        const localId = `offline_${Date.now()}`;
+        const nextSeq = lastSeqRef.current + 1;
+        lastSeqRef.current = nextSeq;
+        const elapsedMs = Math.max(0, Date.now() - recordingStartedAtRef.current);
+        const createdAt = new Date().toISOString();
+        setSegments((prev) => [
+          ...prev,
+          {
+            id: localId,
+            orgId: meeting.orgId,
+            meetingId: meeting.id,
+            sequence: nextSeq,
+            speakerLabel: speakerInput,
+            speakerConfidence: 1,
+            startMs: elapsedMs,
+            endMs: elapsedMs + 1500,
+            text,
+            redactedText: text,
+            language: captionLang === 'auto' ? 'hi-en' : captionLang,
+            hasPii: false,
+            piiTypes: [],
+            isPartial: false,
+            isHighlighted: false,
+            highlightNote: null,
+            source: 'manual',
+            createdAt
+          }
+        ]);
         enqueueOfflineSegment({
-          id: `${Date.now()}`,
+          id: localId,
           meetingId: meeting.id,
           speakerLabel: speakerInput,
           text,
-          createdAt: new Date().toISOString()
+          createdAt
         });
-        setError('Offline: segment queued locally and will sync automatically when connection returns.');
+        setStatusNotice('Offline: transcript line saved locally and will sync automatically when network returns.');
       }
     }
   }
@@ -1248,17 +1366,33 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     }
   }
 
-  async function handleSharePdf() {
-    setBusyAction('share-pdf');
-    setError(null);
+  async function fetchOrBuildPdfExport(): Promise<{
+    format: string;
+    filename: string;
+    content: string;
+    contentType: string;
+    contentBase64?: string;
+  }> {
+    await flushOfflineSegmentsHttp();
     try {
-      const pdfRes = await apiRequest<{
+      return await apiRequest<{
         format: string;
         filename: string;
         content: string;
         contentType: string;
         contentBase64?: string;
       }>(`/api/v1/meetings/${meeting.id}/export?format=pdf`, { token });
+    } catch {
+      const localPdf = buildLocalMeetingPdfExport(meeting, summary, decisions, actions, segments, showRedacted);
+      return { format: 'pdf', ...localPdf };
+    }
+  }
+
+  async function handleSharePdf() {
+    setBusyAction('share-pdf');
+    setError(null);
+    try {
+      const pdfRes = await fetchOrBuildPdfExport();
       setExportedOutput(pdfRes);
       if (pdfRes.contentBase64) {
         await shareNotesNatively({
@@ -1277,17 +1411,49 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     }
   }
 
+  async function handleDownloadMeetingPdf() {
+    setBusyAction('download-pdf');
+    setError(null);
+    try {
+      const pdfRes = await fetchOrBuildPdfExport();
+      setExportedOutput(pdfRes);
+      if (pdfRes.contentBase64) {
+        if (isNativeMobileRuntime()) {
+          await shareNotesNatively({
+            title: `${meeting.title} (PDF)`,
+            text: buildShareableSummaryText(meeting, summary, decisions, actions, shareUrl),
+            fileBase64: pdfRes.contentBase64,
+            fileName: pdfRes.filename,
+            mimeType: pdfRes.contentType || 'application/pdf'
+          });
+        } else {
+          triggerFileDownload(pdfRes.filename, pdfRes.contentBase64, pdfRes.contentType || 'application/pdf', true);
+        }
+        setStatusNotice(`PDF ready (${pdfRes.filename}).`);
+      }
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'PDF download failed');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   async function handleExport(format: 'markdown' | 'json' | 'txt' | 'pdf') {
     setBusyAction(`export-${format}`);
     try {
-      const res = await apiRequest<{
-        format: string;
-        filename: string;
-        content: string;
-        contentType: string;
-        contentBase64?: string;
-      }>(`/api/v1/meetings/${meeting.id}/export?format=${format}`, { token });
-      setExportedOutput(res);
+      if (format === 'pdf') {
+        const res = await fetchOrBuildPdfExport();
+        setExportedOutput(res);
+      } else {
+        const res = await apiRequest<{
+          format: string;
+          filename: string;
+          content: string;
+          contentType: string;
+          contentBase64?: string;
+        }>(`/api/v1/meetings/${meeting.id}/export?format=${format}`, { token });
+        setExportedOutput(res);
+      }
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Export failed');
     } finally {
@@ -1512,13 +1678,64 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       )}
 
       {(isRecording || inVideoCall) && (
-        <div className="vx-banner-info" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+        <div className="vx-card" style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '12px 14px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 13, fontWeight: 700, color: 'var(--vx-accent-primary)' }}>
+              {inVideoCall ? `Live Call Transcript · ${allVideoParticipants.length} participant(s)` : 'Live Mic Transcript'}
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 11.5, color: 'var(--vx-text-muted)' }}>{segments.length} saved</span>
+              <div style={{ width: 100, height: 6, background: '#cbd5e1', borderRadius: 99, overflow: 'hidden' }}>
+                <div style={{ width: `${audioLevel}%`, height: '100%', background: 'var(--vx-accent-primary)', transition: 'width 0.1s linear' }} />
+              </div>
+            </div>
+          </div>
+
+          {segments.slice(-4).map((seg) => (
+            <div key={seg.id} style={{ fontSize: 13, lineHeight: 1.45, color: 'var(--vx-text-primary)' }}>
+              <strong style={{ color: getSpeakerColor(seg.speakerLabel) }}>{seg.speakerLabel}</strong>{' '}
+              <span style={{ fontSize: 11, color: 'var(--vx-text-muted)', fontFamily: 'var(--vx-font-mono)' }}>
+                [{formatDurationMs(seg.startMs)}]
+              </span>
+              {': '}
+              <span>{showRedacted ? seg.redactedText : seg.text}</span>
+            </div>
+          ))}
+
+          {liveInterim ? (
+            <div style={{ fontSize: 13, fontStyle: 'italic', color: 'var(--vx-accent-primary)' }}>
+              Typing live: "{liveInterim}"
+            </div>
+          ) : segments.length === 0 ? (
+            <div style={{ fontSize: 12.5, color: 'var(--vx-text-muted)' }}>
+              Speak now — every spoken sentence appears here and is saved for your end-of-meeting PDF.
+            </div>
+          ) : null}
+        </div>
+      )}
+
+      {!isRecording && !inVideoCall && !isGuestMode && (summary || segments.length > 0) && (
+        <div className="vx-banner-info" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <span>
-            {inVideoCall ? `Call live · ${allVideoParticipants.length} participant(s)` : 'Recording audio'}
-            {liveInterim ? ` — "${liveInterim}"` : ''}
+            <strong>{segments.length}</strong> transcript line(s) stored{summary ? ' · Summary ready' : ''}.
           </span>
-          <div style={{ width: 120, height: 6, background: '#cbd5e1', borderRadius: 99, overflow: 'hidden' }}>
-            <div style={{ width: `${audioLevel}%`, height: '100%', background: 'var(--vx-accent-primary)', transition: 'width 0.1s linear' }} />
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="vx-btn vx-btn-primary"
+              disabled={busyAction !== null}
+              onClick={() => void handleDownloadMeetingPdf()}
+            >
+              Download Meeting PDF
+            </button>
+            <button
+              type="button"
+              className="vx-btn"
+              disabled={busyAction !== null}
+              onClick={() => void handleShareSummaryNotes()}
+            >
+              Share Quick Notes
+            </button>
           </div>
         </div>
       )}
