@@ -3,6 +3,7 @@ package in.vinxa.live;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -21,7 +22,7 @@ import android.os.HandlerThread;
 import android.os.IBinder;
 import android.util.Base64;
 import android.util.DisplayMetrics;
-import android.view.WindowManager;
+import android.view.Display;
 import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 import java.io.ByteArrayOutputStream;
@@ -35,11 +36,12 @@ public class ScreenShareService extends Service {
 
     private static final String CHANNEL_ID = "vinxa_screen_share";
     private static final int NOTIF_ID = 1042;
-    private static final long MIN_FRAME_INTERVAL_MS = 90L;
+    private static final long MIN_FRAME_INTERVAL_MS = 140L;
 
     public interface FrameListener {
         void onStarted();
         void onFrame(String dataUrl, int width, int height);
+        void onError(String message);
         void onStopped();
     }
 
@@ -69,39 +71,56 @@ public class ScreenShareService extends Service {
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         if (intent == null || ACTION_STOP.equals(intent.getAction())) {
-            stopCaptureInternal();
+            stopCaptureInternal(true);
             stopSelf();
             return START_NOT_STICKY;
         }
 
         if (ACTION_START.equals(intent.getAction())) {
-            ensureNotificationChannel();
-            Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle("VINXA LIVE")
-                .setContentText("Sharing your screen in live meeting")
-                .setSmallIcon(getApplicationInfo().icon)
-                .setOngoing(true)
-                .setPriority(NotificationCompat.PRIORITY_LOW)
-                .build();
+            try {
+                ensureNotificationChannel();
+                Intent launchIntent = new Intent(this, MainActivity.class);
+                launchIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                PendingIntent pendingIntent = PendingIntent.getActivity(
+                    this,
+                    1,
+                    launchIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                );
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
-            } else {
-                startForeground(NOTIF_ID, notification);
-            }
+                Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setContentTitle("VINXA LIVE")
+                    .setContentText("Sharing your screen in live meeting")
+                    .setSmallIcon(R.drawable.ic_stat_vinxa)
+                    .setOngoing(true)
+                    .setContentIntent(pendingIntent)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .build();
 
-            int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
-            Intent resultData = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                ? intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent.class)
-                : intent.getParcelableExtra(EXTRA_RESULT_DATA);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                } else {
+                    startForeground(NOTIF_ID, notification);
+                }
 
-            if (resultData == null) {
-                stopCaptureInternal();
+                int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
+                Intent resultData = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    ? intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent.class)
+                    : intent.getParcelableExtra(EXTRA_RESULT_DATA);
+
+                if (resultData == null) {
+                    notifyError("Missing screen share authorization data.");
+                    stopCaptureInternal(true);
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
+
+                startCaptureInternal(resultCode, resultData);
+            } catch (Throwable t) {
+                notifyError("Unable to start screen share: " + t.getMessage());
+                stopCaptureInternal(true);
                 stopSelf();
-                return START_NOT_STICKY;
             }
-
-            startCaptureInternal(resultCode, resultData);
         }
 
         return START_NOT_STICKY;
@@ -122,30 +141,38 @@ public class ScreenShareService extends Service {
     }
 
     private void startCaptureInternal(int resultCode, Intent resultData) {
-        stopCaptureInternal();
+        // Clean up any previous projection resources WITHOUT stopping foreground state!
+        releaseProjectionResources();
         stopping = false;
 
         MediaProjectionManager mgr = (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mgr == null) {
+            notifyError("MediaProjection service unavailable.");
+            stopCaptureInternal(true);
             stopSelf();
             return;
         }
 
         mediaProjection = mgr.getMediaProjection(resultCode, resultData);
         if (mediaProjection == null) {
+            notifyError("Screen capture permission was rejected by the system.");
+            stopCaptureInternal(true);
             stopSelf();
             return;
         }
 
-        DisplayMetrics metrics = getResources().getDisplayMetrics();
-        WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-        if (wm != null && wm.getDefaultDisplay() != null) {
-            wm.getDefaultDisplay().getRealMetrics(metrics);
+        DisplayMetrics metrics = new DisplayMetrics();
+        DisplayManager dm = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        Display display = dm != null ? dm.getDisplay(Display.DEFAULT_DISPLAY) : null;
+        if (display != null) {
+            display.getRealMetrics(metrics);
+        } else {
+            metrics.setTo(getResources().getDisplayMetrics());
         }
 
         int srcW = Math.max(2, metrics.widthPixels);
         int srcH = Math.max(2, metrics.heightPixels);
-        double scale = Math.min(1.0, 720.0 / Math.max(srcW, srcH));
+        double scale = Math.min(1.0, 540.0 / Math.max(srcW, srcH));
         captureWidth = Math.max(2, ((int) (srcW * scale)) & ~1);
         captureHeight = Math.max(2, ((int) (srcH * scale)) & ~1);
         int densityDpi = Math.max(120, metrics.densityDpi);
@@ -158,7 +185,7 @@ public class ScreenShareService extends Service {
             @Override
             public void onStop() {
                 if (!stopping) {
-                    stopCaptureInternal();
+                    stopCaptureInternal(true);
                     stopSelf();
                 }
             }
@@ -170,6 +197,7 @@ public class ScreenShareService extends Service {
             if (stopping) return;
             long now = System.currentTimeMillis();
             Image image = null;
+            Bitmap frameBitmap = null;
             try {
                 image = reader.acquireLatestImage();
                 if (image == null) return;
@@ -179,37 +207,54 @@ public class ScreenShareService extends Service {
                 lastFrameSentAt = now;
 
                 Image.Plane[] planes = image.getPlanes();
-                if (planes.length == 0) return;
+                if (planes == null || planes.length == 0) return;
 
                 ByteBuffer buffer = planes[0].getBuffer();
-                int pixelStride = planes[0].getPixelStride();
-                int rowStride = planes[0].getRowStride();
-                int rowPadding = rowStride - pixelStride * captureWidth;
+                if (buffer == null) return;
 
-                int bitmapWidth = captureWidth + Math.max(0, rowPadding / Math.max(1, pixelStride));
-                Bitmap raw = Bitmap.createBitmap(bitmapWidth, captureHeight, Bitmap.Config.ARGB_8888);
-                raw.copyPixelsFromBuffer(buffer);
-                Bitmap cropped = rowPadding > 0
-                    ? Bitmap.createBitmap(raw, 0, 0, captureWidth, captureHeight)
-                    : raw;
+                int pixelStride = Math.max(1, planes[0].getPixelStride());
+                int rowStride = planes[0].getRowStride();
+                int tightRowBytes = captureWidth * pixelStride;
+
+                frameBitmap = Bitmap.createBitmap(captureWidth, captureHeight, Bitmap.Config.ARGB_8888);
+                if (rowStride == tightRowBytes && buffer.remaining() >= tightRowBytes * captureHeight) {
+                    frameBitmap.copyPixelsFromBuffer(buffer);
+                } else {
+                    byte[] rowBuf = new byte[tightRowBytes];
+                    ByteBuffer tightBuf = ByteBuffer.allocate(tightRowBytes * captureHeight);
+                    int capacity = buffer.limit();
+                    for (int row = 0; row < captureHeight; row++) {
+                        int rowOffset = row * rowStride;
+                        if (rowOffset + tightRowBytes > capacity) {
+                            break;
+                        }
+                        buffer.position(rowOffset);
+                        buffer.get(rowBuf, 0, tightRowBytes);
+                        tightBuf.put(rowBuf);
+                    }
+                    tightBuf.rewind();
+                    frameBitmap.copyPixelsFromBuffer(tightBuf);
+                }
 
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                cropped.compress(Bitmap.CompressFormat.JPEG, 60, baos);
-                if (cropped != raw) {
-                    cropped.recycle();
-                }
-                raw.recycle();
+                frameBitmap.compress(Bitmap.CompressFormat.JPEG, 55, baos);
 
                 String b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP);
                 FrameListener listener = frameListener;
-                if (listener != null) {
+                if (listener != null && !stopping) {
                     listener.onFrame("data:image/jpeg;base64," + b64, captureWidth, captureHeight);
                 }
             } catch (Throwable ignored) {
                 // Ignore transient buffer errors while rotating or closing
             } finally {
+                if (frameBitmap != null && !frameBitmap.isRecycled()) {
+                    frameBitmap.recycle();
+                }
                 if (image != null) {
-                    image.close();
+                    try {
+                        image.close();
+                    } catch (Throwable ignored) {
+                    }
                 }
             }
         }, captureHandler);
@@ -231,15 +276,27 @@ public class ScreenShareService extends Service {
         }
     }
 
-    private void stopCaptureInternal() {
-        stopping = true;
+    private void notifyError(String message) {
+        FrameListener listener = frameListener;
+        if (listener != null) {
+            listener.onError(message);
+        }
+    }
+
+    private void releaseProjectionResources() {
         if (virtualDisplay != null) {
-            virtualDisplay.release();
+            try {
+                virtualDisplay.release();
+            } catch (Throwable ignored) {
+            }
             virtualDisplay = null;
         }
         if (imageReader != null) {
-            imageReader.setOnImageAvailableListener(null, null);
-            imageReader.close();
+            try {
+                imageReader.setOnImageAvailableListener(null, null);
+                imageReader.close();
+            } catch (Throwable ignored) {
+            }
             imageReader = null;
         }
         if (mediaProjection != null) {
@@ -257,24 +314,34 @@ public class ScreenShareService extends Service {
             mediaProjection = null;
         }
         if (captureThread != null) {
-            captureThread.quitSafely();
+            try {
+                captureThread.quitSafely();
+            } catch (Throwable ignored) {
+            }
             captureThread = null;
             captureHandler = null;
         }
+    }
+
+    private void stopCaptureInternal(boolean notifyStopped) {
+        stopping = true;
+        releaseProjectionResources();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } else {
             stopForeground(true);
         }
-        FrameListener listener = frameListener;
-        if (listener != null) {
-            listener.onStopped();
+        if (notifyStopped) {
+            FrameListener listener = frameListener;
+            if (listener != null) {
+                listener.onStopped();
+            }
         }
     }
 
     @Override
     public void onDestroy() {
-        stopCaptureInternal();
+        stopCaptureInternal(false);
         super.onDestroy();
     }
 }
