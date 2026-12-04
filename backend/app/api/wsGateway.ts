@@ -22,6 +22,7 @@ interface RoomClient {
 export class MeetingWebSocketGateway {
   private readonly wss: WebSocketServer;
   private readonly rooms = new Map<string, Set<RoomClient>>();
+  private readonly sseStreams = new Map<string, Set<http.ServerResponse>>();
   private readonly authService: AuthService;
   private readonly meetingService: MeetingService;
   private readonly logger: StructuredLogger;
@@ -69,15 +70,65 @@ export class MeetingWebSocketGateway {
   }
 
   broadcast(meetingId: string, event: Record<string, unknown>, excludePeerId?: string): void {
-    const clients = this.rooms.get(meetingId);
-    if (!clients) return;
     const payload = JSON.stringify(event);
-    for (const c of clients) {
-      if (excludePeerId && c.peerId === excludePeerId) continue;
-      if (c.ws.readyState === WebSocket.OPEN) {
-        c.ws.send(payload);
+    const clients = this.rooms.get(meetingId);
+    if (clients) {
+      for (const c of clients) {
+        if (excludePeerId && c.peerId === excludePeerId) continue;
+        if (c.ws.readyState === WebSocket.OPEN) {
+          c.ws.send(payload);
+        }
       }
     }
+    const sseClients = this.sseStreams.get(meetingId);
+    if (sseClients && sseClients.size > 0) {
+      const sseFrame = `data: ${payload}\n\n`;
+      for (const res of sseClients) {
+        if (!res.writableEnded) {
+          res.write(sseFrame);
+        }
+      }
+    }
+  }
+
+  subscribeSse(orgId: string, meetingId: string, req: http.IncomingMessage, res: http.ServerResponse, lastSequence = 0): void {
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive'
+    });
+
+    let set = this.sseStreams.get(meetingId);
+    if (!set) {
+      set = new Set();
+      this.sseStreams.set(meetingId, set);
+    }
+    set.add(res);
+
+    res.write(`data: ${JSON.stringify({ type: 'sse.ready', meetingId, timestamp: new Date().toISOString() })}\n\n`);
+    const missed = this.meetingService.listTranscriptSegments(orgId, meetingId, lastSequence);
+    if (missed.length > 0) {
+      res.write(`data: ${JSON.stringify({ type: 'transcript.replay', meetingId, segments: missed })}\n\n`);
+    }
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': ping\n\n');
+      }
+    }, 20000);
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      const current = this.sseStreams.get(meetingId);
+      if (current) {
+        current.delete(res);
+        if (current.size === 0) {
+          this.sseStreams.delete(meetingId);
+        }
+      }
+    };
+    req.on('close', cleanup);
+    res.on('close', cleanup);
   }
 
   sendToPeer(meetingId: string, targetPeerId: string, event: Record<string, unknown>): void {
@@ -99,6 +150,12 @@ export class MeetingWebSocketGateway {
       }
     }
     this.rooms.clear();
+    for (const sseSet of this.sseStreams.values()) {
+      for (const res of sseSet) {
+        if (!res.writableEnded) res.end();
+      }
+    }
+    this.sseStreams.clear();
     this.wss.close();
   }
 
