@@ -114,7 +114,7 @@ async function seedDemo() {
     });
 
     app.enterpriseService.detectAndSaveConflicts(orgId, project.id);
-    app.enterpriseService.askEvia(orgId, userId, {
+    await app.enterpriseService.askEvia(orgId, userId, {
       question: 'What was decided about UPI Autopay rollout and retries?'
     });
     app.enterpriseService.registerDevice(orgId, userId, {
