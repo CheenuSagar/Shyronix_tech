@@ -19,6 +19,14 @@ import {
   saveOfflineQueue,
   triggerFileDownload
 } from '../lib/apiClient.ts';
+import {
+  buildShareableSummaryText,
+  checkNativeSpeechAvailable,
+  generateOfflineFallbackIntelligence,
+  shareNotesNatively,
+  startNativeSpeechCapture,
+  stopNativeSpeechCapture
+} from '../lib/nativeBridge.ts';
 import { VideoCallGrid, type VideoTileParticipant } from './VideoCallGrid.tsx';
 
 interface MeetingWorkspaceProps {
@@ -132,6 +140,10 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const recordedChunksRef = useRef<Blob[]>([]);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const speechRecRef = useRef<BrowserSpeechRecognition | null>(null);
+  const nativeSpeechCleanupRef = useRef<(() => Promise<void>) | null>(null);
+  const recordingStartedAtRef = useRef<number>(Date.now());
+  const speakerInputRef = useRef<string>(currentUserName);
+  const captionLangRef = useRef<LanguageTag>(meeting.language);
   const isRecordingRef = useRef(false);
   const lastSeqRef = useRef<number>(0);
   const meetingRef = useRef<Meeting>(meeting);
@@ -143,6 +155,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   micEnabledRef.current = micEnabled;
   camEnabledRef.current = camEnabled;
   screenSharingRef.current = screenSharing;
+  speakerInputRef.current = speakerInput;
+  captionLangRef.current = captionLang;
 
   async function refreshAll() {
     setLoading(true);
@@ -481,8 +495,57 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       } catch {
         // ignore
       }
+      void nativeSpeechCleanupRef.current?.();
+      nativeSpeechCleanupRef.current = null;
     };
   }, []);
+
+  function commitLiveSpokenText(rawText: string) {
+    const text = rawText.trim();
+    if (!text) return;
+    const speaker = speakerInputRef.current.trim() || 'Speaker 1';
+    const lang = captionLangRef.current;
+
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({ type: 'transcript.final', speakerLabel: speaker, text, language: lang })
+      );
+      return;
+    }
+
+    const elapsedMs = Math.max(0, Date.now() - recordingStartedAtRef.current);
+    const localId = `offline_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const nextSeq = lastSeqRef.current + 1;
+    lastSeqRef.current = nextSeq;
+    const optimisticSeg: TranscriptSegment = {
+      id: localId,
+      orgId: meetingRef.current.orgId,
+      meetingId: meetingRef.current.id,
+      sequence: nextSeq,
+      speakerLabel: speaker,
+      speakerConfidence: 0.9,
+      startMs: elapsedMs,
+      endMs: elapsedMs + 2000,
+      text,
+      redactedText: text,
+      language: lang === 'auto' ? 'hi-en' : lang,
+      hasPii: false,
+      piiTypes: [],
+      isPartial: false,
+      isHighlighted: false,
+      highlightNote: null,
+      source: 'live_ws',
+      createdAt: new Date().toISOString()
+    };
+    setSegments((prev) => [...prev, optimisticSeg]);
+    enqueueOfflineSegment({
+      id: localId,
+      meetingId: meetingRef.current.id,
+      speakerLabel: speaker,
+      text,
+      createdAt: optimisticSeg.createdAt
+    });
+  }
 
   function startBrowserSpeechRecognition() {
     const win = window as unknown as {
@@ -496,7 +559,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       const rec = new SpeechRec();
       rec.continuous = true;
       rec.interimResults = true;
-      rec.lang = captionLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
+      rec.lang = captionLangRef.current === 'hi-IN' ? 'hi-IN' : 'en-IN';
       rec.onresult = (ev) => {
         let interim = '';
         for (let i = ev.resultIndex; i < ev.results.length; i += 1) {
@@ -504,20 +567,22 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
           if (!transcript) continue;
           if (ev.results[i].isFinal) {
             setLiveInterim('');
-            if (wsRef.current?.readyState === WebSocket.OPEN) {
-              wsRef.current.send(
-                JSON.stringify({ type: 'transcript.final', speakerLabel: speakerInput, text: transcript, language: captionLang })
-              );
-            }
+            commitLiveSpokenText(transcript);
           } else {
             interim += `${transcript} `;
           }
         }
         if (interim) {
-          setLiveInterim(`${speakerInput}: ${interim.trim()}`);
+          const speaker = speakerInputRef.current.trim() || 'Speaker 1';
+          setLiveInterim(`${speaker}: ${interim.trim()}`);
           if (wsRef.current?.readyState === WebSocket.OPEN) {
             wsRef.current.send(
-              JSON.stringify({ type: 'transcript.partial', speakerLabel: speakerInput, text: interim.trim(), language: captionLang })
+              JSON.stringify({
+                type: 'transcript.partial',
+                speakerLabel: speaker,
+                text: interim.trim(),
+                language: captionLangRef.current
+              })
             );
           }
         }
@@ -545,12 +610,47 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     setError(null);
     setStatusNotice(null);
     setBusyAction('start-rec');
+    recordingStartedAtRef.current = Date.now();
 
     try {
       let combinedStream: MediaStream | null = null;
       const wantVideo = captureMode === 'video_call';
+      const useNativeSpeech = captureMode === 'mic' && (await checkNativeSpeechAvailable());
 
-      if (navigator.mediaDevices?.getUserMedia) {
+      if (useNativeSpeech) {
+        try {
+          nativeSpeechCleanupRef.current = await startNativeSpeechCapture(captionLangRef.current, {
+            onPartial: (partialText) => {
+              const speaker = speakerInputRef.current.trim() || 'Speaker 1';
+              setLiveInterim(`${speaker}: ${partialText}`);
+              if (wsRef.current?.readyState === WebSocket.OPEN) {
+                wsRef.current.send(
+                  JSON.stringify({
+                    type: 'transcript.partial',
+                    speakerLabel: speaker,
+                    text: partialText,
+                    language: captionLangRef.current
+                  })
+                );
+              }
+            },
+            onFinal: (finalText) => {
+              setLiveInterim('');
+              commitLiveSpokenText(finalText);
+            },
+            onRms: (level) => setAudioLevel(level)
+          });
+          setMicPermission('granted');
+          setMicEnabled(true);
+        } catch (nativeErr) {
+          setMicPermission('denied');
+          setError(
+            `Microphone access denied (${nativeErr instanceof Error ? nativeErr.message : 'permission blocked'}).`
+          );
+          setBusyAction(null);
+          return;
+        }
+      } else if (navigator.mediaDevices?.getUserMedia) {
         try {
           let userStream: MediaStream;
           if (wantVideo) {
@@ -650,14 +750,23 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         }
       }
 
-      const res = await apiRequest<{ meeting: Meeting; recording: RecordingMetadata }>(
-        `/api/v1/meetings/${meeting.id}/recordings/start`,
-        { method: 'POST', token, body: { mimeType: 'audio/wav', sampleRateHz: 16000 } }
-      );
+      try {
+        const res = await apiRequest<{ meeting: Meeting; recording: RecordingMetadata }>(
+          `/api/v1/meetings/${meeting.id}/recordings/start`,
+          { method: 'POST', token, body: { mimeType: 'audio/wav', sampleRateHz: 16000 } }
+        );
+        setRecordings((prev) => [res.recording, ...prev]);
+        onMeetingUpdated(res.meeting);
+      } catch {
+        setStatusNotice('Offline recording started — transcript will sync automatically when network returns.');
+      }
+
       setIsRecording(true);
-      setRecordings((prev) => [res.recording, ...prev]);
-      onMeetingUpdated(res.meeting);
-      startBrowserSpeechRecognition();
+      if (!useNativeSpeech) {
+        startBrowserSpeechRecognition();
+      } else {
+        setStatusNotice('Live phone transcription active (continues even if screen locks).');
+      }
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Could not start capture');
     } finally {
@@ -676,6 +785,9 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         // ignore
       }
       speechRecRef.current = null;
+      await nativeSpeechCleanupRef.current?.();
+      nativeSpeechCleanupRef.current = null;
+      await stopNativeSpeechCapture();
 
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         await new Promise<void>((resolve) => {
@@ -722,23 +834,34 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         return;
       }
 
-      const res = await apiRequest<{
-        meeting: Meeting;
-        recording: RecordingMetadata | null;
-        summary: MeetingSummary | null;
-        decisions: Decision[];
-        actionItems: ActionItem[];
-      }>(`/api/v1/meetings/${meeting.id}/recordings/stop`, { method: 'POST', token, body: {} });
+      try {
+        const res = await apiRequest<{
+          meeting: Meeting;
+          recording: RecordingMetadata | null;
+          summary: MeetingSummary | null;
+          decisions: Decision[];
+          actionItems: ActionItem[];
+        }>(`/api/v1/meetings/${meeting.id}/recordings/stop`, { method: 'POST', token, body: {} });
 
-      setIsRecording(false);
-      onMeetingUpdated(res.meeting);
-      if (res.summary) setSummary(res.summary);
-      if (res.decisions) setDecisions(res.decisions);
-      if (res.actionItems) setActions(res.actionItems);
-      if (res.summary) {
-        setStatusNotice('Call ended — summary, decisions, and action items auto-generated.');
+        setIsRecording(false);
+        onMeetingUpdated(res.meeting);
+        if (res.summary) setSummary(res.summary);
+        if (res.decisions) setDecisions(res.decisions);
+        if (res.actionItems) setActions(res.actionItems);
+        if (res.summary) {
+          setStatusNotice('Recording stopped — summary, decisions, and action items ready to share.');
+          setTab('summary');
+        }
+        await refreshAll();
+      } catch {
+        const localIntel = generateOfflineFallbackIntelligence(meetingRef.current, segments);
+        setIsRecording(false);
+        setSummary(localIntel.summary);
+        setDecisions(localIntel.decisions);
+        setActions(localIntel.actionItems);
+        setTab('summary');
+        setStatusNotice('Offline mode — summary & action items generated locally on your phone.');
       }
-      await refreshAll();
     } catch (err) {
       setError(err instanceof ApiClientError ? err.message : 'Could not stop call');
     } finally {
@@ -940,7 +1063,78 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       setActions(acts);
       setTab('summary');
     } catch (err) {
-      setError(err instanceof ApiClientError ? err.message : 'AI generation failed');
+      if (segments.length > 0) {
+        const localIntel = generateOfflineFallbackIntelligence(meeting, segments);
+        setSummary(localIntel.summary);
+        setDecisions(localIntel.decisions);
+        setActions(localIntel.actionItems);
+        setTab('summary');
+        setStatusNotice('Generated local summary & action items from captured transcript.');
+      } else {
+        setError(err instanceof ApiClientError ? err.message : 'AI generation failed');
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleShareSummaryNotes() {
+    setBusyAction('share-notes');
+    setError(null);
+    try {
+      let currentShareUrl = shareUrl;
+      if (!currentShareUrl && !isGuestMode) {
+        try {
+          const res = await apiRequest<{ shareToken: string }>(`/api/v1/meetings/${meeting.id}/share`, { method: 'POST', token });
+          currentShareUrl = `${getPublicAppOrigin()}/?share=${res.shareToken}`;
+          setShareUrl(currentShareUrl);
+          onMeetingUpdated({ ...meeting, shareToken: res.shareToken });
+        } catch {
+          // offline: share summary text directly without link
+        }
+      }
+      const text = buildShareableSummaryText(meeting, summary, decisions, actions, currentShareUrl);
+      const mode = await shareNotesNatively({
+        title: `${meeting.title} — Meeting Notes`,
+        text,
+        url: currentShareUrl ?? undefined
+      });
+      setStatusNotice(
+        mode === 'fallback'
+          ? 'Summary & action items copied to clipboard.'
+          : 'Share sheet opened for meeting notes.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to share notes');
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleSharePdf() {
+    setBusyAction('share-pdf');
+    setError(null);
+    try {
+      const pdfRes = await apiRequest<{
+        format: string;
+        filename: string;
+        content: string;
+        contentType: string;
+        contentBase64?: string;
+      }>(`/api/v1/meetings/${meeting.id}/export?format=pdf`, { token });
+      setExportedOutput(pdfRes);
+      if (pdfRes.contentBase64) {
+        await shareNotesNatively({
+          title: `${meeting.title} (PDF)`,
+          text: buildShareableSummaryText(meeting, summary, decisions, actions, shareUrl),
+          fileBase64: pdfRes.contentBase64,
+          fileName: pdfRes.filename,
+          mimeType: pdfRes.contentType || 'application/pdf'
+        });
+        setStatusNotice(`PDF ready to share (${pdfRes.filename}).`);
+      }
+    } catch (err) {
+      setError(err instanceof ApiClientError ? err.message : 'PDF share failed');
     } finally {
       setBusyAction(null);
     }
@@ -1102,24 +1296,24 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Header & Controls */}
-      <div className="vx-card" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 14 }}>
+      {/* Clean Zoom-style Header & Primary Call Controls */}
+      <div className="vx-card" style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
         <div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <h2 style={{ margin: 0, fontSize: 20 }}>{meeting.title}</h2>
+            <h2 style={{ margin: 0, fontSize: 19 }}>{meeting.title}</h2>
             <span className={`vx-badge ${isRecording || inVideoCall ? 'vx-badge-live' : 'vx-badge-success'}`}>
               {inVideoCall ? 'LIVE VIDEO CALL' : isRecording ? 'LIVE RECORDING' : meeting.status.toUpperCase()}
             </span>
-            <span className="vx-badge">{formatLanguageLabel(meeting.language)}</span>
-            <span className="vx-badge">WS: {wsState}</span>
-            {micPermission !== 'unknown' && <span className="vx-badge">Mic: {micPermission}</span>}
           </div>
-          <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--vx-text-secondary)' }}>
-            {meeting.agenda || 'No agenda provided'} · Duration {formatDurationMs(meeting.durationMs)} · {recordings.length} recording(s)
+          <p style={{ margin: '5px 0 0', fontSize: 12.5, color: 'var(--vx-text-secondary)' }}>
+            {formatLanguageLabel(meeting.language)} · {formatDurationMs(meeting.durationMs)}
+            {meeting.agenda ? ` · ${meeting.agenda}` : ''}
+            {wsState !== 'connected' ? ` · ${wsState}` : ''}
+            {micPermission === 'denied' ? ' · Mic blocked' : ''}
           </p>
         </div>
 
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
           {!isRecording && !inVideoCall ? (
             <>
               <button
@@ -1161,44 +1355,6 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
               Invite to Video Call
             </button>
           )}
-
-          <button type="button" className="vx-btn" onClick={() => void handleHighlightLatestOrSegment()}>
-            Highlight Moment
-          </button>
-
-          {!isGuestMode && (
-            <>
-              <label className="vx-btn" style={{ cursor: 'pointer' }}>
-                Upload WAV
-                <input type="file" accept="audio/wav,.wav,audio/webm" onChange={handleWavUpload} style={{ display: 'none' }} />
-              </label>
-
-              <button
-                type="button"
-                className="vx-btn"
-                disabled={busyAction !== null}
-                onClick={() => void handleGenerateIntelligence()}
-              >
-                {busyAction === 'intel' ? 'Generating...' : 'Generate Summary & Extract'}
-              </button>
-
-              <button type="button" className="vx-btn" onClick={() => void handleShareLink()}>
-                Share Read-Only Link
-              </button>
-              <button type="button" className="vx-btn" onClick={() => void handleExport('markdown')}>
-                Export MD
-              </button>
-              <button type="button" className="vx-btn" onClick={() => void handleExport('pdf')}>
-                Export PDF
-              </button>
-              <button type="button" className="vx-btn" onClick={() => void handleRedactMeeting()}>
-                Redact PII
-              </button>
-              <button type="button" className="vx-btn vx-btn-danger" onClick={() => void handleDeleteMeeting()}>
-                Delete Meeting
-              </button>
-            </>
-          )}
         </div>
       </div>
 
@@ -1221,10 +1377,10 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       {(isRecording || inVideoCall) && (
         <div className="vx-banner-info" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
           <span>
-            Live capture active ({inVideoCall ? `Face-to-Face Video · ${allVideoParticipants.length} participant(s)` : captureMode === 'mic_and_tab' ? 'Mic + Tab' : 'Mic'})
-            {liveInterim ? ` — Live: "${liveInterim}"` : ' — streaming over WebSocket'}
+            {inVideoCall ? `Call live · ${allVideoParticipants.length} participant(s)` : 'Recording audio'}
+            {liveInterim ? ` — "${liveInterim}"` : ''}
           </span>
-          <div style={{ width: 160, height: 8, background: '#cbd5e1', borderRadius: 99, overflow: 'hidden' }}>
+          <div style={{ width: 120, height: 6, background: '#cbd5e1', borderRadius: 99, overflow: 'hidden' }}>
             <div style={{ width: `${audioLevel}%`, height: '100%', background: 'var(--vx-accent-primary)', transition: 'width 0.1s linear' }} />
           </div>
         </div>
@@ -1232,8 +1388,8 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
       {inviteUrl && (
         <div className="vx-banner-info" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <span>
-            Video Call Invite Link (No Login Needed):{' '}
+          <span style={{ wordBreak: 'break-all' }}>
+            Invite Link:{' '}
             <a href={inviteUrl} target="_blank" rel="noreferrer" style={{ fontWeight: 700, textDecoration: 'underline' }}>
               {inviteUrl}
             </a>
@@ -1257,7 +1413,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
 
       {shareUrl && (
         <div className="vx-banner-info" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          <span>
+          <span style={{ wordBreak: 'break-all' }}>
             Read-only share link:{' '}
             <a href={shareUrl} target="_blank" rel="noreferrer" style={{ fontWeight: 700, textDecoration: 'underline' }}>
               {shareUrl}
@@ -1279,9 +1435,9 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       )}
 
       {highlightedSegments.length > 0 && (
-        <div className="vx-card" style={{ padding: '12px 16px' }}>
-          <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--vx-status-warning)', marginBottom: 8 }}>
-            HIGHLIGHTED MOMENTS ({highlightedSegments.length}) — Click to jump
+        <div className="vx-card" style={{ padding: '10px 14px' }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--vx-status-warning)', marginBottom: 6 }}>
+            HIGHLIGHTED MOMENTS ({highlightedSegments.length})
           </div>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             {highlightedSegments.map((h) => (
@@ -1301,34 +1457,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         </div>
       )}
 
-      {/* Live Transcript / Utterance Stream Composer */}
-      <form onSubmit={handleSendCaption} className="vx-card" style={{ display: 'grid', gridTemplateColumns: '150px 130px 1fr auto', gap: 10, alignItems: 'center' }}>
-        <input
-          aria-label="Speaker Label"
-          className="vx-input"
-          value={speakerInput}
-          onChange={(e) => setSpeakerInput(e.target.value)}
-          placeholder="Speaker 1"
-        />
-        <select aria-label="Language" className="vx-select" value={captionLang} onChange={(e) => setCaptionLang(e.target.value as LanguageTag)}>
-          <option value="auto">Auto</option>
-          <option value="hi-en">Hinglish</option>
-          <option value="en-IN">Indian EN</option>
-          <option value="hi-IN">Hindi</option>
-        </select>
-        <input
-          aria-label="Live Transcript Input"
-          className="vx-input"
-          value={captionInput}
-          onChange={(e) => setCaptionInput(e.target.value)}
-          placeholder="Stream live spoken segment (e.g., 'We finalized Q1 budget; Rohan will send report kal sham tak')"
-        />
-        <button type="submit" className="vx-btn vx-btn-primary">
-          Send Segment
-        </button>
-      </form>
-
-      {/* Tabs */}
+      {/* Notes, Transcript & Meeting Intelligence */}
       <div className="vx-card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 14 }}>
           <div className="vx-tabs" style={{ borderBottom: 'none', paddingBottom: 0 }}>
@@ -1343,11 +1472,76 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
             ))}
           </div>
 
-          <label style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 6, color: 'var(--vx-text-secondary)' }}>
-            <input type="checkbox" checked={showRedacted} onChange={(e) => setShowRedacted(e.target.checked)} />
-            Show PII-redacted view
-          </label>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            {!isGuestMode && (
+              <button
+                type="button"
+                className="vx-btn"
+                disabled={busyAction !== null}
+                onClick={() => void handleGenerateIntelligence()}
+              >
+                {busyAction === 'intel' ? 'Generating...' : 'Generate Summary & Extract'}
+              </button>
+            )}
+            <label style={{ fontSize: 12.5, display: 'flex', alignItems: 'center', gap: 6, color: 'var(--vx-text-secondary)' }}>
+              <input type="checkbox" checked={showRedacted} onChange={(e) => setShowRedacted(e.target.checked)} />
+              Hide PII
+            </label>
+          </div>
         </div>
+
+        {tab === 'transcript' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginBottom: 14 }}>
+            <form onSubmit={handleSendCaption} className="vx-composer-grid">
+              <input
+                aria-label="Speaker Label"
+                className="vx-input"
+                value={speakerInput}
+                onChange={(e) => setSpeakerInput(e.target.value)}
+                placeholder="Speaker"
+              />
+              <select aria-label="Language" className="vx-select" value={captionLang} onChange={(e) => setCaptionLang(e.target.value as LanguageTag)}>
+                <option value="auto">Auto</option>
+                <option value="hi-en">Hinglish</option>
+                <option value="en-IN">Indian EN</option>
+                <option value="hi-IN">Hindi</option>
+              </select>
+              <input
+                aria-label="Live Transcript Input"
+                className="vx-input"
+                value={captionInput}
+                onChange={(e) => setCaptionInput(e.target.value)}
+                placeholder="Type a note or live transcript line..."
+              />
+              <button type="submit" className="vx-btn vx-btn-primary">
+                Send Segment
+              </button>
+            </form>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <span style={{ fontSize: 12, color: 'var(--vx-text-muted)', fontWeight: 600 }}>Speaker:</span>
+              {[currentUserName, 'Customer', 'Speaker 2'].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className={`vx-tab ${speakerInput === preset ? 'active' : ''}`}
+                  style={{ padding: '4px 10px', fontSize: 12, border: '1px solid var(--vx-border-subtle)' }}
+                  onClick={() => setSpeakerInput(preset)}
+                >
+                  {preset}
+                </button>
+              ))}
+              <button type="button" className="vx-btn" onClick={() => void handleHighlightLatestOrSegment()}>
+                Highlight Moment
+              </button>
+              {!isGuestMode && (
+                <label className="vx-btn" style={{ cursor: 'pointer' }}>
+                  Upload WAV
+                  <input type="file" accept="audio/wav,.wav,audio/webm" onChange={handleWavUpload} style={{ display: 'none' }} />
+                </label>
+              )}
+            </div>
+          </div>
+        )}
 
         {loading ? (
           <p style={{ color: 'var(--vx-text-secondary)' }}>Loading meeting intelligence...</p>
@@ -1528,66 +1722,95 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
         )}
       </div>
 
-      {/* Quick Ask EVIA + Export Preview */}
+      {/* Compact Share, Export, AI & Meeting Controls */}
       {!isGuestMode && (
-        <div className="vx-grid-2">
-          <div className="vx-card">
-            <h3 className="vx-card-title">Ask EVIA About This Meeting</h3>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <input
-                className="vx-input"
-                value={quickQuestion}
-                onChange={(e) => setQuickQuestion(e.target.value)}
-                placeholder="e.g., What deadline was decided for the report?"
-              />
+        <div className="vx-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <input
+              className="vx-input"
+              style={{ flex: '1 1 220px' }}
+              value={quickQuestion}
+              onChange={(e) => setQuickQuestion(e.target.value)}
+              placeholder="Ask EVIA about this meeting..."
+            />
+            <button
+              type="button"
+              className="vx-btn vx-btn-primary"
+              onClick={() => {
+                if (quickQuestion.trim()) {
+                  onAskEviaAboutMeeting(meeting.id, quickQuestion.trim());
+                }
+              }}
+            >
+              Ask EVIA
+            </button>
+          </div>
+
+          <div className="vx-tools-strip" style={{ paddingTop: 10, borderTop: '1px solid var(--vx-border-subtle)' }}>
+            <div className="vx-tools-group">
               <button
                 type="button"
                 className="vx-btn vx-btn-primary"
-                onClick={() => {
-                  if (quickQuestion.trim()) {
-                    onAskEviaAboutMeeting(meeting.id, quickQuestion.trim());
-                  }
-                }}
+                disabled={busyAction !== null}
+                onClick={() => void handleShareSummaryNotes()}
               >
-                Ask EVIA
+                Share Notes
+              </button>
+              <button
+                type="button"
+                className="vx-btn"
+                disabled={busyAction !== null}
+                onClick={() => void handleSharePdf()}
+              >
+                Share PDF
+              </button>
+              <button type="button" className="vx-btn" onClick={() => void handleShareLink()}>
+                Share Read-Only Link
+              </button>
+              <button type="button" className="vx-btn" onClick={() => void handleExport('markdown')}>
+                Export MD
+              </button>
+              <button type="button" className="vx-btn" onClick={() => void handleExport('pdf')}>
+                Export PDF
+              </button>
+              <button type="button" className="vx-btn" onClick={() => void handleRedactMeeting()}>
+                Redact PII
               </button>
             </div>
+            <button type="button" className="vx-btn vx-btn-danger" onClick={() => void handleDeleteMeeting()}>
+              Delete Meeting
+            </button>
           </div>
 
-          <div className="vx-card">
-            <div className="vx-card-title">
-              <span>Export Result</span>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button type="button" className="vx-btn" onClick={() => void handleExport('markdown')}>MD</button>
-                <button type="button" className="vx-btn" onClick={() => void handleExport('pdf')}>PDF</button>
-                <button type="button" className="vx-btn" onClick={() => void handleExport('json')}>JSON</button>
-                <button type="button" className="vx-btn" onClick={() => void handleExport('txt')}>TXT</button>
+          {exportedOutput && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 8, borderTop: '1px solid var(--vx-border-subtle)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <strong style={{ fontSize: 13 }}>{exportedOutput.filename}</strong>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button type="button" className="vx-btn" onClick={() => void handleExport('json')}>JSON</button>
+                  <button type="button" className="vx-btn" onClick={() => void handleExport('txt')}>TXT</button>
+                  <button type="button" className="vx-btn" onClick={() => setExportedOutput(null)}>Close</button>
+                </div>
               </div>
+              <pre style={{ margin: 0, maxHeight: 160, overflow: 'auto', fontSize: 12, background: 'var(--vx-bg-elevated)', padding: 10, borderRadius: 8 }}>
+                {exportedOutput.content}
+              </pre>
+              <button
+                type="button"
+                className="vx-btn vx-btn-primary"
+                onClick={() =>
+                  triggerFileDownload(
+                    exportedOutput.filename,
+                    exportedOutput.contentBase64 ?? exportedOutput.content,
+                    exportedOutput.contentType,
+                    Boolean(exportedOutput.contentBase64)
+                  )
+                }
+              >
+                Download {exportedOutput.filename}
+              </button>
             </div>
-            {exportedOutput ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <pre style={{ margin: 0, maxHeight: 160, overflow: 'auto', fontSize: 12, background: 'var(--vx-bg-elevated)', padding: 10, borderRadius: 8 }}>
-                  {exportedOutput.content}
-                </pre>
-                <button
-                  type="button"
-                  className="vx-btn vx-btn-primary"
-                  onClick={() =>
-                    triggerFileDownload(
-                      exportedOutput.filename,
-                      exportedOutput.contentBase64 ?? exportedOutput.content,
-                      exportedOutput.contentType,
-                      Boolean(exportedOutput.contentBase64)
-                    )
-                  }
-                >
-                  Download {exportedOutput.filename}
-                </button>
-              </div>
-            ) : (
-              <p style={{ margin: 0, fontSize: 13, color: 'var(--vx-text-muted)' }}>Choose MD, PDF, JSON, or TXT to preview and download.</p>
-            )}
-          </div>
+          )}
         </div>
       )}
     </div>

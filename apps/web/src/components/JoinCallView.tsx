@@ -121,7 +121,9 @@ export const JoinCallView: React.FC<{ inviteToken: string }> = ({ inviteToken })
     <div className="vx-auth-wrap">
       <div className="vx-auth-card" style={{ maxWidth: 540 }}>
         <div className="vx-brand" style={{ padding: 0, marginBottom: 14 }}>
-          <div className="vx-brand-mark">VL</div>
+          <div className="vx-brand-mark" style={{ width: 42, height: 42 }}>
+            <img src="/vinxa-logo.png" alt="VINXA LIVE" className="vx-brand-logo" />
+          </div>
           <div>
             <div className="vx-brand-title">VINXA LIVE · VIDEO ROOM</div>
             <div className="vx-brand-sub">{roomInfo ? roomInfo.title : 'Preparing meeting room...'}</div>

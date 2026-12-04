@@ -101,7 +101,7 @@ export const EviaPanel: React.FC<EviaPanelProps> = ({
             e.preventDefault();
             void askQuestion();
           }}
-          style={{ display: 'grid', gridTemplateColumns: '220px 1fr auto', gap: 10 }}
+          className="vx-evia-form"
         >
           <select
             aria-label="Scope Meeting"
@@ -133,13 +133,13 @@ export const EviaPanel: React.FC<EviaPanelProps> = ({
 
       {/* Missed Meeting Catch-Up */}
       <div className="vx-card">
-        <div className="vx-card-title">
+        <div className="vx-card-title" style={{ flexWrap: 'wrap' }}>
           <span>Missed-Meeting Intelligence</span>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', flex: '1 1 260px', justifyContent: 'flex-end' }}>
             <select
               aria-label="Missed Meeting Select"
               className="vx-select"
-              style={{ width: 240 }}
+              style={{ flex: '1 1 180px', maxWidth: 260 }}
               value={selectedMeetingId}
               onChange={(e) => setSelectedMeetingId(e.target.value)}
             >

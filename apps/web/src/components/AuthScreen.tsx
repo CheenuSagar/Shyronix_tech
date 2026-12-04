@@ -60,7 +60,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onAuthenticated }) => {
     <div className="vx-auth-wrap">
       <div className="vx-auth-card">
         <div className="vx-brand" style={{ padding: 0, marginBottom: 18 }}>
-          <div className="vx-brand-mark">VL</div>
+          <div className="vx-brand-mark" style={{ width: 44, height: 44 }}>
+            <img src="/vinxa-logo.png" alt="VINXA LIVE" className="vx-brand-logo" />
+          </div>
           <div>
             <div className="vx-brand-title">VINXA LIVE</div>
             <div className="vx-brand-sub">India-first AI Meeting Intelligence</div>

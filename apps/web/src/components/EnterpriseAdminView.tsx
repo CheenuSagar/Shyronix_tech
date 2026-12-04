@@ -233,7 +233,7 @@ export const EnterpriseAdminView: React.FC<EnterpriseAdminViewProps> = ({ token,
         <div className="vx-card">
           <h3 className="vx-card-title">Integrations & Connector Boundaries</h3>
           {isAdmin && (
-            <form onSubmit={addIntegration} style={{ display: 'grid', gridTemplateColumns: '130px 1fr 1fr auto', gap: 8, marginBottom: 12 }}>
+            <form onSubmit={addIntegration} className="vx-inline-form-4">
               <select className="vx-select" value={intProvider} onChange={(e) => setIntProvider(e.target.value as IntegrationConfig['provider'])}>
                 <option value="slack">Slack</option>
                 <option value="jira">Jira</option>
@@ -276,7 +276,7 @@ export const EnterpriseAdminView: React.FC<EnterpriseAdminViewProps> = ({ token,
         <div className="vx-card">
           <h3 className="vx-card-title">Organization Members ({members.length}) & Notifications ({notifications.length})</h3>
           {isAdmin && (
-            <form onSubmit={inviteMember} style={{ display: 'grid', gridTemplateColumns: '1fr 120px auto', gap: 8, marginBottom: 12 }}>
+            <form onSubmit={inviteMember} className="vx-inline-form-3">
               <input
                 aria-label="Member Email"
                 type="email"

@@ -11,8 +11,10 @@ import { JoinCallView } from './components/JoinCallView.tsx';
 import {
   apiRequest,
   ApiClientError,
+  loadCachedMeetings,
   loadOfflineQueue,
   loadStoredSession,
+  saveCachedMeetings,
   saveStoredSession,
   setSessionUpdateListener,
   type AuthSession
@@ -56,15 +58,26 @@ export const App: React.FC = () => {
     void apiRequest<Meeting[]>('/api/v1/meetings', { token: session.accessToken })
       .then((list) => {
         setMeetings(list);
+        saveCachedMeetings(list);
         if (list.length > 0 && !selectedMeetingId) {
           setSelectedMeetingId(list[0].id);
         }
       })
       .catch((err) => {
-        if (err instanceof ApiClientError && err.status === 401) {
+        if (
+          err instanceof ApiClientError &&
+          (err.status === 401 || (err.status === 403 && /membership|revoked/i.test(err.message)))
+        ) {
           handleLogout();
         } else {
-          setGlobalError(err instanceof Error ? err.message : 'Failed to load meetings');
+          const cached = loadCachedMeetings<Meeting>();
+          if (cached.length > 0) {
+            setMeetings(cached);
+            if (!selectedMeetingId) setSelectedMeetingId(cached[0].id);
+            setGlobalError('Offline mode: showing locally cached meetings.');
+          } else {
+            setGlobalError(err instanceof Error ? err.message : 'Failed to load meetings');
+          }
         }
       })
       .finally(() => setLoadingMeetings(false));
@@ -143,9 +156,16 @@ export const App: React.FC = () => {
 
   return (
     <div className="vx-shell">
+      <div
+        className={`vx-sidebar-backdrop ${mobileNavOpen ? 'open' : ''}`}
+        onClick={() => setMobileNavOpen(false)}
+        aria-hidden="true"
+      />
       <aside className={`vx-sidebar ${mobileNavOpen ? 'open' : ''}`}>
         <div className="vx-brand">
-          <div className="vx-brand-mark">VL</div>
+          <div className="vx-brand-mark">
+            <img src="/vinxa-logo.png" alt="VINXA LIVE" className="vx-brand-logo" />
+          </div>
           <div>
             <div className="vx-brand-title">VINXA LIVE</div>
             <div className="vx-brand-sub">{session.organization.name}</div>
@@ -247,8 +267,8 @@ export const App: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {offlineCount > 0 && <span className="vx-badge vx-badge-warning">Offline queue: {offlineCount}</span>}
-            <span className="vx-badge vx-badge-success">Tenant Isolated</span>
+            {offlineCount > 0 && <span className="vx-badge vx-badge-warning">Offline: {offlineCount}</span>}
+            <span className="vx-badge vx-badge-success vx-hide-mobile">Tenant Isolated</span>
           </div>
         </header>
 
@@ -334,12 +354,23 @@ export const App: React.FC = () => {
                 </div>
 
                 <div className="vx-card">
-                  <h2 className="vx-card-title">Command Centre Status</h2>
-                  <p style={{ margin: '0 0 10px', fontSize: 13.5, color: 'var(--vx-text-secondary)', lineHeight: 1.5 }}>
-                    Welcome back, <strong>{session.user.fullName}</strong>. Your workspace runs with automatic Indian PII redaction,
-                    Hinglish deadline recognition, live WebSocket transcription, and EVIA evidence search.
+                  <h2 className="vx-card-title">Quick Actions</h2>
+                  <p style={{ margin: '0 0 12px', fontSize: 13.5, color: 'var(--vx-text-secondary)', lineHeight: 1.5 }}>
+                    Welcome, <strong>{session.user.fullName}</strong>. Start a call above or jump straight into your workspace.
                   </p>
                   <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    {activeMeeting && (
+                      <button
+                        type="button"
+                        className="vx-btn vx-btn-primary"
+                        onClick={() => {
+                          setSelectedMeetingId(activeMeeting.id);
+                          setView('meeting');
+                        }}
+                      >
+                        Join Latest Room
+                      </button>
+                    )}
                     <button type="button" className="vx-btn" onClick={() => setView('evia')}>
                       Open EVIA Copilot
                     </button>

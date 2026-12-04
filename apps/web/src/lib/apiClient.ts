@@ -19,6 +19,7 @@ export interface OfflineQueuedSegment {
 
 const SESSION_KEY = 'vinxa.session.v1';
 const OFFLINE_QUEUE_KEY = 'vinxa.offline_queue.v1';
+const MEETINGS_CACHE_KEY = 'vinxa.meetings_cache.v1';
 
 export class ApiClientError extends Error {
   readonly code: string;
@@ -65,6 +66,23 @@ export function enqueueOfflineSegment(item: OfflineQueuedSegment): OfflineQueued
 
 export function saveOfflineQueue(items: OfflineQueuedSegment[]): void {
   localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(items));
+}
+
+export function loadCachedMeetings<T>(): T[] {
+  try {
+    const raw = localStorage.getItem(MEETINGS_CACHE_KEY);
+    return raw ? (JSON.parse(raw) as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedMeetings<T>(items: T[]): void {
+  try {
+    localStorage.setItem(MEETINGS_CACHE_KEY, JSON.stringify(items));
+  } catch {
+    // ignore storage quota errors
+  }
 }
 
 export function getApiBaseUrl(): string {

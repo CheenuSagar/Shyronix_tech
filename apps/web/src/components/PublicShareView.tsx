@@ -64,13 +64,18 @@ export const PublicShareView: React.FC<{ shareToken: string }> = ({ shareToken }
   return (
     <div style={{ maxWidth: 980, margin: '0 auto', padding: '28px 20px', display: 'flex', flexDirection: 'column', gap: 16 }}>
       <div className="vx-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
-        <div>
-          <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--vx-accent-primary)', letterSpacing: '0.06em' }}>
-            VINXA LIVE · READ-ONLY SHARED NOTES
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <div className="vx-brand-mark" style={{ width: 44, height: 44 }}>
+            <img src="/vinxa-logo.png" alt="VINXA LIVE" className="vx-brand-logo" />
           </div>
-          <h1 style={{ margin: '4px 0 4px', fontSize: 22 }}>{data.meeting.title}</h1>
-          <div style={{ fontSize: 13, color: 'var(--vx-text-secondary)' }}>
-            {formatLanguageLabel(data.meeting.language)} · Duration {formatDurationMs(data.meeting.durationMs)} · {data.meeting.agenda || 'Meeting Notes'}
+          <div>
+            <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--vx-accent-primary)', letterSpacing: '0.06em' }}>
+              VINXA LIVE · READ-ONLY SHARED NOTES
+            </div>
+            <h1 style={{ margin: '4px 0 4px', fontSize: 22 }}>{data.meeting.title}</h1>
+            <div style={{ fontSize: 13, color: 'var(--vx-text-secondary)' }}>
+              {formatLanguageLabel(data.meeting.language)} · Duration {formatDurationMs(data.meeting.durationMs)} · {data.meeting.agenda || 'Meeting Notes'}
+            </div>
           </div>
         </div>
         <span className="vx-badge vx-badge-success">PII Protected Read-Only</span>
