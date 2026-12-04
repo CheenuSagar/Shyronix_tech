@@ -135,10 +135,11 @@ export class ApiRouter {
         if (actor.scopedMeetingId) {
           const targetMeetingId = matched.params.id ?? url.searchParams.get('meetingId');
           const allowedGuestPath =
-            targetMeetingId === actor.scopedMeetingId &&
-            (url.pathname.startsWith(`/api/v1/meetings/${actor.scopedMeetingId}`) ||
-              url.pathname === '/api/v1/decisions' ||
-              url.pathname === '/api/v1/action-items');
+            url.pathname === '/api/v1/rtc/ice-servers' ||
+            (targetMeetingId === actor.scopedMeetingId &&
+              (url.pathname.startsWith(`/api/v1/meetings/${actor.scopedMeetingId}`) ||
+                url.pathname === '/api/v1/decisions' ||
+                url.pathname === '/api/v1/action-items'));
           if (!allowedGuestPath) {
             throw new ApiError(403, 'GUEST_SCOPE_FORBIDDEN', 'Guest call token is restricted to its invited meeting');
           }
@@ -158,7 +159,7 @@ export class ApiRouter {
       };
 
       const result = await matched.route.handler(ctx);
-      if (!res.writableEnded) {
+      if (!res.headersSent && !res.writableEnded) {
         const statusCode = method === 'POST' && result !== null ? 200 : 200;
         if (result === undefined) {
           res.writeHead(204);

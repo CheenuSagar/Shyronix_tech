@@ -30,9 +30,28 @@ export function registerAllRoutes(deps: {
 }) {
   const { router, db, config, authService, meetingService, recordingService, enterpriseService, speechPipeline, auditService, retentionWorker } = deps;
 
-  // --- Health & OpenAPI ---
+  // --- Health, RTC ICE & OpenAPI ---
   router.register('GET', '/api/v1/health', () => ({ status: 'ok', service: 'vinxa-live-api', timestamp: new Date().toISOString() }), { auth: false });
   router.register('GET', '/api/v1/openapi.json', ({ url }) => buildOpenApiSpec(`${url.protocol}//${url.host}`), { auth: false });
+  router.register('GET', '/api/v1/rtc/ice-servers', () => {
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' }
+    ];
+    const turnUrls = config.turnUrls
+      .split(',')
+      .map((u) => u.trim())
+      .filter(Boolean);
+    if (turnUrls.length > 0) {
+      iceServers.push({
+        urls: turnUrls.length === 1 ? turnUrls[0] : turnUrls,
+        ...(config.turnUsername ? { username: config.turnUsername } : {}),
+        ...(config.turnCredential ? { credential: config.turnCredential } : {})
+      });
+    }
+    return { iceServers };
+  });
 
   // --- Authentication ---
   router.register('POST', '/api/v1/auth/register', async ({ readJson, ipAddress }) => {
@@ -188,6 +207,16 @@ export function registerAllRoutes(deps: {
   router.register('GET', '/api/v1/meetings/:id', ({ actor, params }) => {
     assertPermission(actor!.role, 'meeting:read');
     return meetingService.getMeeting(actor!.orgId, params.id);
+  });
+  router.register('GET', '/api/v1/meetings/:id/events', ({ actor, params, url, req, res }) => {
+    assertPermission(actor!.role, 'meeting:read');
+    meetingService.getMeeting(actor!.orgId, params.id);
+    const lastSequence = Number(url.searchParams.get('lastSequence') ?? 0);
+    const gateway = deps.getWsGateway();
+    if (!gateway) {
+      throw new ApiError(503, 'REALTIME_UNAVAILABLE', 'Live event stream is not ready');
+    }
+    gateway.subscribeSse(actor!.orgId, params.id, req, res, Number.isFinite(lastSequence) ? lastSequence : 0);
   });
   router.register('PATCH', '/api/v1/meetings/:id', async ({ actor, params, readJson }) => {
     assertPermission(actor!.role, 'meeting:write');

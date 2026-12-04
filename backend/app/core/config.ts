@@ -26,6 +26,9 @@ export interface AppConfig {
   enableAutoRedaction: boolean;
   recordingsDir: string;
   serveStaticWeb: boolean;
+  turnUrls: string;
+  turnUsername: string;
+  turnCredential: string;
 }
 
 export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
@@ -54,6 +57,9 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     defaultRetentionDays: overrides.defaultRetentionDays ?? Number(process.env.DEFAULT_RETENTION_DAYS ?? 90),
     enableAutoRedaction: overrides.enableAutoRedaction ?? (process.env.ENABLE_AUTO_REDACTION ?? 'true') === 'true',
     recordingsDir,
-    serveStaticWeb: overrides.serveStaticWeb ?? (process.env.SERVE_STATIC_WEB ?? 'false') === 'true'
+    serveStaticWeb: overrides.serveStaticWeb ?? (process.env.SERVE_STATIC_WEB ?? 'false') === 'true',
+    turnUrls: overrides.turnUrls ?? process.env.TURN_URLS ?? '',
+    turnUsername: overrides.turnUsername ?? process.env.TURN_USERNAME ?? '',
+    turnCredential: overrides.turnCredential ?? process.env.TURN_CREDENTIAL ?? ''
   };
 }
