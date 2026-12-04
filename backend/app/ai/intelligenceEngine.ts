@@ -280,6 +280,92 @@ export class IntelligenceEngine {
     };
   }
 
+  async answerEviaQuestionWithAi(
+    question: string,
+    corpus: Array<{
+      meetingId: string;
+      meetingTitle: string;
+      segmentId: string;
+      speakerLabel: string;
+      startMs: number;
+      text: string;
+    }>
+  ): Promise<{ answer: string; confidence: number; citations: EviaCitation[]; provider: string }> {
+    const localResult = this.answerEviaQuestion(question, corpus);
+    if (corpus.length === 0) {
+      return { ...localResult, provider: 'local-evia-rag' };
+    }
+
+    const contextSnippets =
+      localResult.citations.length > 0
+        ? localResult.citations.map((c) => `- [${c.meetingTitle} | ${c.speakerLabel} @ ${formatMsShort(c.startMs)}] ${c.quote}`)
+        : corpus.slice(0, 8).map((c) => `- [${c.meetingTitle} | ${c.speakerLabel} @ ${formatMsShort(c.startMs)}] ${c.text}`);
+
+    const prompt = [
+      'You are EVIA, VINXA LIVE AI Meeting Copilot. Answer factually using ONLY the verified transcript evidence below. Reply concisely in clear English or Hinglish matching the question language, and mention speaker/timestamp where helpful.',
+      `Question: ${question}`,
+      'Transcript Evidence:',
+      ...contextSnippets
+    ].join('\n');
+
+    if (this.config.aiProvider === 'gemini' && this.config.geminiApiKey) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(this.config.geminiApiKey)}`;
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+        });
+        if (resp.ok) {
+          const json = (await resp.json()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const text = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
+          if (text) {
+            return {
+              answer: text,
+              confidence: Math.max(localResult.confidence, 0.78),
+              citations: localResult.citations,
+              provider: 'gemini-evia-rag'
+            };
+          }
+        }
+      } catch {
+        // Fallback to local RAG
+      }
+    } else if (this.config.aiProvider === 'openai' && this.config.openaiApiKey) {
+      try {
+        const resp = await fetch('https://api.openai.com/v1/chat/completions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${this.config.openaiApiKey}`
+          },
+          body: JSON.stringify({
+            model: 'gpt-4o-mini',
+            messages: [{ role: 'user', content: prompt }]
+          })
+        });
+        if (resp.ok) {
+          const json = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
+          const text = json.choices?.[0]?.message?.content?.trim();
+          if (text) {
+            return {
+              answer: text,
+              confidence: Math.max(localResult.confidence, 0.78),
+              citations: localResult.citations,
+              provider: 'openai-evia-rag'
+            };
+          }
+        }
+      } catch {
+        // Fallback to local RAG
+      }
+    }
+
+    return { ...localResult, provider: 'local-evia-rag' };
+  }
+
   detectDecisionConflicts(
     decisions: Array<{
       id: string;

@@ -159,7 +159,7 @@ export class EnterpriseService {
   }
 
   // --- EVIA Copilot ---
-  askEvia(orgId: string, userId: string, input: { question: string; meetingId?: string; projectId?: string }): EviaAnswer {
+  async askEvia(orgId: string, userId: string, input: { question: string; meetingId?: string; projectId?: string }): Promise<EviaAnswer> {
     let sql = `
       SELECT s.id as segmentId, s.meeting_id as meetingId, m.title as meetingTitle,
              s.speaker_label as speakerLabel, s.start_ms as startMs,
@@ -188,14 +188,14 @@ export class EnterpriseService {
       text: string;
     }>;
 
-    const result = this.intelligence.answerEviaQuestion(input.question, corpus);
+    const result = await this.intelligence.answerEviaQuestionWithAi(input.question, corpus);
     const queryId = generateId('evi');
     const createdAt = new Date().toISOString();
 
     this.db
       .prepare(
         `INSERT INTO evia_queries (id, org_id, user_id, meeting_id, project_id, question, answer, confidence, citations_json, provider, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'local-evia-rag', ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         queryId,
@@ -207,6 +207,7 @@ export class EnterpriseService {
         result.answer,
         result.confidence,
         JSON.stringify(result.citations),
+        result.provider,
         createdAt
       );
 
@@ -216,7 +217,7 @@ export class EnterpriseService {
       answer: result.answer,
       confidence: result.confidence,
       citations: result.citations,
-      provider: 'local-evia-rag',
+      provider: result.provider,
       createdAt
     };
   }
