@@ -63,8 +63,8 @@ const BRANCH_RULES = [
   },
   {
     branch: 'Khushi-Kumari',
-    title: 'feat(web): Light theme Command Centre, Consent, Tab Audio, Live STT, Highlights, EVIA & Public Share UI',
-    match: (rel) => rel.startsWith('packages/ui/') || rel.startsWith('apps/web/') || rel.startsWith('apps/mobile/')
+    title: 'feat(web): Light theme Command Centre, Big Screen Call, Offline Notes, Native Share & Logo UI',
+    match: (rel) => rel.startsWith('packages/ui/') || rel.startsWith('apps/web/')
   },
   {
     branch: 'Sadique',
@@ -73,9 +73,19 @@ const BRANCH_RULES = [
       ['README.md', 'docker-compose.yml', 'render.yaml'].includes(rel) ||
       rel.startsWith('apps/desktop/') ||
       rel.startsWith('infrastructure/') ||
-      rel.startsWith('scripts/') ||
-      rel.startsWith('docs/') ||
-      rel.startsWith('.github/')
+      (rel.startsWith('scripts/') &&
+        rel !== 'scripts/build-mobile-web.mjs' &&
+        rel !== 'scripts/build-android-apk.mjs') ||
+      rel.startsWith('docs/')
+  },
+  {
+    branch: 'Rohit',
+    title: 'feat(mobile): Android Capacitor app, notch insets, native speech/foreground service, share sheet & branding',
+    match: (rel) =>
+      rel.startsWith('apps/mobile/') ||
+      rel === 'scripts/build-mobile-web.mjs' ||
+      rel === 'scripts/build-android-apk.mjs' ||
+      rel === '.github/workflows/build-android.yml'
   }
 ];
 
