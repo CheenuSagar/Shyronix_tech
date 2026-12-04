@@ -3,7 +3,6 @@
   "appName": "VINXA LIVE",
   "webDir": "../web/dist",
   "server": {
-    "url": "https://vinxa-live-api.onrender.com",
     "androidScheme": "https",
     "cleartext": false,
     "allowNavigation": [
@@ -14,6 +13,7 @@
   "android": {
     "allowMixedContent": false,
     "captureInput": true,
-    "webContentsDebuggingEnabled": true
+    "webContentsDebuggingEnabled": true,
+    "adjustMarginsForEdgeToEdge": "force"
   }
 }
