@@ -21,11 +21,15 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* https://*.vinxa.in wss://*.vinxa.in"
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* https://*.vinxa.in wss://*.vinxa.in https://vinxa-live-api.onrender.com wss://vinxa-live-api.onrender.com"
     }
   },
   "bundle": {
     "active": true,
+    "icon": [
+      "icons/icon.png",
+      "icons/icon.ico"
+    ],
     "targets": ["nsis", "msi", "dmg", "deb", "appimage"]
   }
 }
