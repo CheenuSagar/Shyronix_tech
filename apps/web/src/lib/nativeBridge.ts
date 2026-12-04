@@ -274,3 +274,106 @@ export function generateOfflineFallbackIntelligence(
 
   return { summary, decisions, actionItems };
 }
+
+interface VinxaScreenSharePluginInterface {
+  startCapture: () => Promise<{ started: boolean }>;
+  stopCapture: () => Promise<void>;
+  addListener: (
+    eventName: 'frame' | 'stopped',
+    cb: (data: Record<string, unknown>) => void
+  ) => Promise<PluginListenerHandle>;
+}
+
+function getVinxaScreenSharePlugin(): VinxaScreenSharePluginInterface | null {
+  if (typeof window === 'undefined') return null;
+  const cap = (window as unknown as {
+    Capacitor?: { Plugins?: { VinxaScreenShare?: VinxaScreenSharePluginInterface } };
+  }).Capacitor;
+  return cap?.Plugins?.VinxaScreenShare ?? null;
+}
+
+export function isNativeScreenShareAvailable(): boolean {
+  return Boolean(getVinxaScreenSharePlugin());
+}
+
+export async function startNativeScreenShare(onStopped?: () => void): Promise<{
+  stream: MediaStream;
+  stop: () => Promise<void>;
+}> {
+  const plugin = getVinxaScreenSharePlugin();
+  if (!plugin) {
+    throw new Error('Native screen share plugin is unavailable.');
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 540;
+  canvas.height = 960;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  const handles: PluginListenerHandle[] = [];
+  let closed = false;
+  let drawing = false;
+
+  const cleanup = async () => {
+    if (closed) return;
+    closed = true;
+    for (const h of handles) {
+      await h.remove().catch(() => {});
+    }
+    await plugin.stopCapture().catch(() => {});
+  };
+
+  handles.push(
+    await plugin.addListener('frame', (ev) => {
+      if (closed || drawing || typeof ev.dataUrl !== 'string') return;
+      drawing = true;
+      const img = new Image();
+      img.onload = () => {
+        if (!closed && ctx) {
+          if (img.width > 0 && img.height > 0 && (canvas.width !== img.width || canvas.height !== img.height)) {
+            canvas.width = img.width;
+            canvas.height = img.height;
+          }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        }
+        drawing = false;
+      };
+      img.onerror = () => {
+        drawing = false;
+      };
+      img.src = ev.dataUrl;
+    })
+  );
+
+  handles.push(
+    await plugin.addListener('stopped', () => {
+      void cleanup();
+      onStopped?.();
+    })
+  );
+
+  try {
+    await plugin.startCapture();
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+
+  const streamCanvas = canvas as HTMLCanvasElement & { captureStream?: (fps?: number) => MediaStream };
+  if (typeof streamCanvas.captureStream !== 'function') {
+    await cleanup();
+    throw new Error('Canvas stream capture is unsupported in this WebView.');
+  }
+  const stream = streamCanvas.captureStream(12);
+  return { stream, stop: cleanup };
+}
+
+export async function stopNativeScreenShare(): Promise<void> {
+  const plugin = getVinxaScreenSharePlugin();
+  if (!plugin) return;
+  await plugin.stopCapture().catch(() => {});
+}

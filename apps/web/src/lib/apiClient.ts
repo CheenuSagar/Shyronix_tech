@@ -97,6 +97,17 @@ export function getApiBaseUrl(): string {
 }
 
 export function getPublicAppOrigin(): string {
+  if (typeof window !== 'undefined') {
+    const origin = window.location.origin;
+    if (
+      origin &&
+      !origin.startsWith('http://localhost') &&
+      !origin.startsWith('https://localhost') &&
+      !origin.startsWith('capacitor://')
+    ) {
+      return origin;
+    }
+  }
   const apiBase = getApiBaseUrl();
   if (apiBase) return apiBase;
   return typeof window !== 'undefined' ? window.location.origin : '';

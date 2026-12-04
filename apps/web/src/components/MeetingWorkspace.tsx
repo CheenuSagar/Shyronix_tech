@@ -14,11 +14,17 @@ import {
   ApiClientError,
   buildWsUrl,
   enqueueOfflineSegment,
+  getApiBaseUrl,
   getPublicAppOrigin,
   loadOfflineQueue,
   saveOfflineQueue,
   triggerFileDownload
 } from '../lib/apiClient.ts';
+import {
+  isNativeScreenShareAvailable,
+  startNativeScreenShare,
+  stopNativeScreenShare
+} from '../lib/nativeBridge.ts';
 import {
   buildShareableSummaryText,
   checkNativeSpeechAvailable,
@@ -126,6 +132,11 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   );
 
   const wsRef = useRef<WebSocket | null>(null);
+  const iceServersRef = useRef<RTCIceServer[]>([
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' }
+  ]);
   const selfPeerIdRef = useRef<string>('local');
   const peerConnectionsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
@@ -136,6 +147,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const tabStreamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
+  const nativeScreenStopRef = useRef<(() => Promise<void>) | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -206,10 +218,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     if (existing) return existing;
 
     const pc = new RTCPeerConnection({
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' }
-      ]
+      iceServers: iceServersRef.current
     });
 
     const localStream = localCallStreamRef.current;
@@ -337,10 +346,179 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     void refreshAll();
   }, [meeting.id]);
 
-  // Live WebSocket connection (Transcript + WebRTC Signaling)
+  // Fetch ICE/TURN config and run live WebSocket + HTTP SSE fallback
+  useEffect(() => {
+    void apiRequest<{ iceServers: RTCIceServer[] }>('/api/v1/rtc/ice-servers', { token })
+      .then((res) => {
+        if (Array.isArray(res.iceServers) && res.iceServers.length > 0) {
+          iceServersRef.current = res.iceServers;
+        }
+      })
+      .catch(() => {});
+  }, [token]);
+
   useEffect(() => {
     let closedByEffect = false;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let sseAbortController: AbortController | null = null;
+
+    function stopSseFallback() {
+      if (sseAbortController) {
+        sseAbortController.abort();
+        sseAbortController = null;
+      }
+    }
+
+    async function handleRealtimePayload(payload: any, ws?: WebSocket) {
+      if (payload.type === 'connection.ready') {
+        if (payload.selfPeerId) selfPeerIdRef.current = payload.selfPeerId;
+        if (Array.isArray(payload.segments) && payload.segments.length > 0) {
+          setSegments((prev) => {
+            const existingIds = new Set(prev.map((p) => p.id));
+            const merged = [...prev, ...payload.segments.filter((s: TranscriptSegment) => !existingIds.has(s.id))];
+            lastSeqRef.current = merged.reduce((max, s) => Math.max(max, s.sequence), 0);
+            return merged;
+          });
+        }
+        if (Array.isArray(payload.peers)) {
+          for (const peer of payload.peers as PeerMeta[]) {
+            await negotiateWithPeer(peer);
+          }
+        }
+        if (ws && ws.readyState === WebSocket.OPEN && localCallStreamRef.current) {
+          ws.send(
+            JSON.stringify({
+              type: 'rtc.media_state',
+              micEnabled: micEnabledRef.current,
+              camEnabled: localCallStreamRef.current.getVideoTracks().length > 0 && camEnabledRef.current,
+              screenSharing: screenSharingRef.current
+            })
+          );
+        }
+      } else if (payload.type === 'transcript.replay' && Array.isArray(payload.segments)) {
+        setSegments((prev) => {
+          const existingIds = new Set(prev.map((p) => p.id));
+          const merged = [...prev, ...payload.segments.filter((s: TranscriptSegment) => !existingIds.has(s.id))];
+          lastSeqRef.current = merged.reduce((max, s) => Math.max(max, s.sequence), 0);
+          return merged;
+        });
+      } else if (payload.type === 'room.peer_joined' && payload.peer) {
+        await negotiateWithPeer(payload.peer as PeerMeta);
+        if (ws && ws.readyState === WebSocket.OPEN && localCallStreamRef.current) {
+          ws.send(
+            JSON.stringify({
+              type: 'rtc.media_state',
+              micEnabled: micEnabledRef.current,
+              camEnabled: localCallStreamRef.current.getVideoTracks().length > 0 && camEnabledRef.current,
+              screenSharing: screenSharingRef.current
+            })
+          );
+        }
+      } else if (payload.type === 'room.peer_left' && payload.peerId) {
+        const pc = peerConnectionsRef.current.get(payload.peerId);
+        pc?.close();
+        peerConnectionsRef.current.delete(payload.peerId);
+        pendingIceRef.current.delete(payload.peerId);
+        setRemotePeers((prev) => prev.filter((p) => p.peerId !== payload.peerId));
+      } else if (payload.type === 'rtc.offer' && payload.fromPeerId && payload.sdp) {
+        const pc = createOrGetPeerConnection({
+          peerId: payload.fromPeerId,
+          displayName: payload.fromDisplayName ?? 'Participant',
+          micEnabled: true,
+          camEnabled: true
+        });
+        if (pc && ws && ws.readyState === WebSocket.OPEN) {
+          if (pc.signalingState !== 'stable') {
+            await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+          }
+          await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+          await flushPendingIce(payload.fromPeerId, pc);
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          ws.send(JSON.stringify({ type: 'rtc.answer', targetPeerId: payload.fromPeerId, sdp: answer }));
+        }
+      } else if (payload.type === 'rtc.answer' && payload.fromPeerId && payload.sdp) {
+        const pc = peerConnectionsRef.current.get(payload.fromPeerId);
+        if (pc && pc.signalingState === 'have-local-offer') {
+          await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+          await flushPendingIce(payload.fromPeerId, pc);
+        }
+      } else if (payload.type === 'rtc.ice_candidate' && payload.fromPeerId && payload.candidate) {
+        const pc = peerConnectionsRef.current.get(payload.fromPeerId);
+        if (pc) {
+          if (pc.remoteDescription) {
+            await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
+          } else {
+            const q = pendingIceRef.current.get(payload.fromPeerId) ?? [];
+            q.push(payload.candidate);
+            pendingIceRef.current.set(payload.fromPeerId, q);
+          }
+        }
+      } else if (payload.type === 'rtc.media_state' && payload.peerId) {
+        setRemotePeers((prev) =>
+          prev.map((p) =>
+            p.peerId === payload.peerId
+              ? {
+                  ...p,
+                  micEnabled: payload.micEnabled ?? p.micEnabled,
+                  camEnabled: payload.camEnabled ?? p.camEnabled,
+                  screenSharing: payload.screenSharing ?? p.screenSharing
+                }
+              : p
+          )
+        );
+      } else if (payload.type === 'transcript.partial' && payload.text) {
+        setLiveInterim(`${payload.speakerLabel ?? 'Speaker 1'}: ${payload.text}`);
+      } else if (payload.type === 'transcript.segment' && payload.segment) {
+        const seg = payload.segment as TranscriptSegment;
+        lastSeqRef.current = Math.max(lastSeqRef.current, seg.sequence);
+        setLiveInterim('');
+        setSegments((prev) => (prev.some((p) => p.id === seg.id) ? prev : [...prev, seg]));
+      } else if (payload.type === 'meeting.status' && payload.status) {
+        onMeetingUpdated({ ...meetingRef.current, status: payload.status });
+      }
+    }
+
+    async function startSseFallback() {
+      if (closedByEffect || sseAbortController) return;
+      const controller = new AbortController();
+      sseAbortController = controller;
+      try {
+        const base = getApiBaseUrl();
+        const res = await fetch(
+          `${base}/api/v1/meetings/${encodeURIComponent(meeting.id)}/events?lastSequence=${lastSeqRef.current}`,
+          {
+            headers: { Authorization: `Bearer ${token}` },
+            signal: controller.signal
+          }
+        );
+        if (!res.ok || !res.body) return;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!closedByEffect && !controller.signal.aborted) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const line = frame
+              .split('\n')
+              .find((l) => l.startsWith('data:'));
+            if (!line) continue;
+            try {
+              const payload = JSON.parse(line.slice(5).trim());
+              await handleRealtimePayload(payload);
+            } catch {
+              // ignore malformed SSE event
+            }
+          }
+        }
+      } catch {
+        // ignore aborted or transient SSE failure
+      }
+    }
 
     function connect() {
       if (closedByEffect) return;
@@ -349,6 +527,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       wsRef.current = ws;
 
       ws.onopen = () => {
+        stopSseFallback();
         setWsState('connected');
         const queue = loadOfflineQueue();
         const mine = queue.filter((q) => q.meetingId === meeting.id);
@@ -363,106 +542,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       ws.onmessage = async (ev) => {
         try {
           const payload = JSON.parse(ev.data as string);
-          if (payload.type === 'connection.ready') {
-            if (payload.selfPeerId) selfPeerIdRef.current = payload.selfPeerId;
-            if (Array.isArray(payload.segments) && payload.segments.length > 0) {
-              setSegments((prev) => {
-                const existingIds = new Set(prev.map((p) => p.id));
-                const merged = [...prev, ...payload.segments.filter((s: TranscriptSegment) => !existingIds.has(s.id))];
-                lastSeqRef.current = merged.reduce((max, s) => Math.max(max, s.sequence), 0);
-                return merged;
-              });
-            }
-            if (Array.isArray(payload.peers)) {
-              for (const peer of payload.peers as PeerMeta[]) {
-                await negotiateWithPeer(peer);
-              }
-            }
-            if (localCallStreamRef.current) {
-              ws.send(
-                JSON.stringify({
-                  type: 'rtc.media_state',
-                  micEnabled: micEnabledRef.current,
-                  camEnabled: localCallStreamRef.current.getVideoTracks().length > 0 && camEnabledRef.current,
-                  screenSharing: screenSharingRef.current
-                })
-              );
-            }
-          } else if (payload.type === 'room.peer_joined' && payload.peer) {
-            await negotiateWithPeer(payload.peer as PeerMeta);
-            if (localCallStreamRef.current) {
-              ws.send(
-                JSON.stringify({
-                  type: 'rtc.media_state',
-                  micEnabled: micEnabledRef.current,
-                  camEnabled: localCallStreamRef.current.getVideoTracks().length > 0 && camEnabledRef.current,
-                  screenSharing: screenSharingRef.current
-                })
-              );
-            }
-          } else if (payload.type === 'room.peer_left' && payload.peerId) {
-            const pc = peerConnectionsRef.current.get(payload.peerId);
-            pc?.close();
-            peerConnectionsRef.current.delete(payload.peerId);
-            pendingIceRef.current.delete(payload.peerId);
-            setRemotePeers((prev) => prev.filter((p) => p.peerId !== payload.peerId));
-          } else if (payload.type === 'rtc.offer' && payload.fromPeerId && payload.sdp) {
-            const pc = createOrGetPeerConnection({
-              peerId: payload.fromPeerId,
-              displayName: payload.fromDisplayName ?? 'Participant',
-              micEnabled: true,
-              camEnabled: true
-            });
-            if (pc) {
-              if (pc.signalingState !== 'stable') {
-                await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
-              }
-              await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-              await flushPendingIce(payload.fromPeerId, pc);
-              const answer = await pc.createAnswer();
-              await pc.setLocalDescription(answer);
-              ws.send(JSON.stringify({ type: 'rtc.answer', targetPeerId: payload.fromPeerId, sdp: answer }));
-            }
-          } else if (payload.type === 'rtc.answer' && payload.fromPeerId && payload.sdp) {
-            const pc = peerConnectionsRef.current.get(payload.fromPeerId);
-            if (pc && pc.signalingState === 'have-local-offer') {
-              await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
-              await flushPendingIce(payload.fromPeerId, pc);
-            }
-          } else if (payload.type === 'rtc.ice_candidate' && payload.fromPeerId && payload.candidate) {
-            const pc = peerConnectionsRef.current.get(payload.fromPeerId);
-            if (pc) {
-              if (pc.remoteDescription) {
-                await pc.addIceCandidate(new RTCIceCandidate(payload.candidate)).catch(() => {});
-              } else {
-                const q = pendingIceRef.current.get(payload.fromPeerId) ?? [];
-                q.push(payload.candidate);
-                pendingIceRef.current.set(payload.fromPeerId, q);
-              }
-            }
-          } else if (payload.type === 'rtc.media_state' && payload.peerId) {
-            setRemotePeers((prev) =>
-              prev.map((p) =>
-                p.peerId === payload.peerId
-                  ? {
-                      ...p,
-                      micEnabled: payload.micEnabled ?? p.micEnabled,
-                      camEnabled: payload.camEnabled ?? p.camEnabled,
-                      screenSharing: payload.screenSharing ?? p.screenSharing
-                    }
-                  : p
-              )
-            );
-          } else if (payload.type === 'transcript.partial' && payload.text) {
-            setLiveInterim(`${payload.speakerLabel ?? 'Speaker 1'}: ${payload.text}`);
-          } else if (payload.type === 'transcript.segment' && payload.segment) {
-            const seg = payload.segment as TranscriptSegment;
-            lastSeqRef.current = Math.max(lastSeqRef.current, seg.sequence);
-            setLiveInterim('');
-            setSegments((prev) => (prev.some((p) => p.id === seg.id) ? prev : [...prev, seg]));
-          } else if (payload.type === 'meeting.status' && payload.status) {
-            onMeetingUpdated({ ...meetingRef.current, status: payload.status });
-          }
+          await handleRealtimePayload(payload, ws);
         } catch {
           // ignore malformed frames
         }
@@ -471,6 +551,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       ws.onclose = () => {
         setWsState('disconnected');
         if (!closedByEffect) {
+          void startSseFallback();
           reconnectTimer = setTimeout(connect, 2000);
         }
       };
@@ -479,6 +560,7 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     connect();
     return () => {
       closedByEffect = true;
+      stopSseFallback();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       closeAllPeerConnections();
       wsRef.current?.close();
@@ -802,6 +884,9 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
       setLocalCallStream(null);
       tabStreamRef.current?.getTracks().forEach((t) => t.stop());
       tabStreamRef.current = null;
+      await nativeScreenStopRef.current?.().catch(() => {});
+      nativeScreenStopRef.current = null;
+      await stopNativeScreenShare();
       screenStreamRef.current?.getTracks().forEach((t) => t.stop());
       screenStreamRef.current = null;
       setInVideoCall(false);
@@ -887,43 +972,95 @@ export const MeetingWorkspace: React.FC<MeetingWorkspaceProps> = ({
     wsRef.current?.send(JSON.stringify({ type: 'rtc.media_state', camEnabled: next }));
   }
 
-  async function toggleScreenShare() {
-    if (screenSharing) {
-      screenStreamRef.current?.getTracks().forEach((t) => t.stop());
-      screenStreamRef.current = null;
-      setScreenSharing(false);
-      const camTrack = localCallStream?.getVideoTracks()[0];
-      if (camTrack) {
-        for (const pc of peerConnectionsRef.current.values()) {
-          const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
-          if (sender) void sender.replaceTrack(camTrack);
-        }
+  async function stopActiveScreenShare() {
+    await nativeScreenStopRef.current?.().catch(() => {});
+    nativeScreenStopRef.current = null;
+    await stopNativeScreenShare();
+    screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    screenStreamRef.current = null;
+    setScreenSharing(false);
+    const camTrack = localCallStreamRef.current?.getVideoTracks()[0] ?? null;
+    for (const pc of peerConnectionsRef.current.values()) {
+      const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (sender) {
+        void sender.replaceTrack(camTrack);
       }
-      wsRef.current?.send(JSON.stringify({ type: 'rtc.media_state', screenSharing: false }));
+    }
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'rtc.media_state',
+          screenSharing: false,
+          camEnabled: Boolean(camTrack && camEnabledRef.current)
+        })
+      );
+    }
+  }
+
+  async function attachScreenShareStream(screenStream: MediaStream) {
+    screenStreamRef.current = screenStream;
+    const screenTrack = screenStream.getVideoTracks()[0];
+    if (!screenTrack) {
+      throw new Error('No video track captured for screen sharing.');
+    }
+    setScreenSharing(true);
+    for (const [peerId, pc] of peerConnectionsRef.current.entries()) {
+      const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+      if (sender) {
+        await sender.replaceTrack(screenTrack);
+      } else {
+        pc.addTrack(screenTrack, screenStream);
+        await sendOfferToPeer(peerId, pc);
+      }
+    }
+    screenTrack.onended = () => {
+      void stopActiveScreenShare();
+    };
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'rtc.media_state',
+          screenSharing: true,
+          camEnabled: true
+        })
+      );
+    }
+  }
+
+  async function toggleScreenShare() {
+    if (screenSharingRef.current) {
+      await stopActiveScreenShare();
       return;
     }
 
-    if (!navigator.mediaDevices?.getDisplayMedia) return;
-    try {
-      const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-      screenStreamRef.current = screenStream;
-      const screenTrack = screenStream.getVideoTracks()[0];
-      setScreenSharing(true);
-      for (const pc of peerConnectionsRef.current.values()) {
-        const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
-        if (sender) {
-          void sender.replaceTrack(screenTrack);
-        } else {
-          pc.addTrack(screenTrack, screenStream);
+    if (navigator.mediaDevices?.getDisplayMedia) {
+      try {
+        const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        await attachScreenShareStream(screenStream);
+        return;
+      } catch (err) {
+        if (err instanceof Error && err.name === 'NotAllowedError') {
+          return;
         }
+        // Fall through to native Android MediaProjection if WebView rejected getDisplayMedia
       }
-      screenTrack.onended = () => {
-        void toggleScreenShare();
-      };
-      wsRef.current?.send(JSON.stringify({ type: 'rtc.media_state', screenSharing: true }));
-    } catch {
-      // cancelled
     }
+
+    if (isNativeScreenShareAvailable()) {
+      try {
+        const nativeCapture = await startNativeScreenShare(() => {
+          void stopActiveScreenShare();
+        });
+        nativeScreenStopRef.current = nativeCapture.stop;
+        await attachScreenShareStream(nativeCapture.stream);
+        setStatusNotice('Mobile screen sharing is live.');
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Screen share permission was cancelled.');
+      }
+      return;
+    }
+
+    setError('Screen sharing is not supported in this mobile browser. Open VINXA LIVE APK or a desktop browser to share your screen.');
   }
 
   async function handleInviteLink() {
