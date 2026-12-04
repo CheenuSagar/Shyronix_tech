@@ -19,3 +19,10 @@ execSync('npx cap sync android', {
   cwd: MOBILE_DIR,
   stdio: 'inherit'
 });
+
+console.log('Restoring default relative-API web dist for local/E2E/Docker serving...');
+execSync('npm --workspace=@vinxa/web run build', {
+  cwd: REPO_ROOT,
+  env: { ...process.env, VITE_API_URL: '' },
+  stdio: 'inherit'
+});
