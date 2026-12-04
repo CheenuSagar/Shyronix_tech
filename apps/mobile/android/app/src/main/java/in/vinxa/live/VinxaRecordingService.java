@@ -48,7 +48,7 @@ public class VinxaRecordingService extends Service {
         Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("VINXA LIVE — Recording Active")
             .setContentText("Capturing microphone & live meeting transcript (works with screen locked)")
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_vinxa)
             .setOngoing(true)
             .setContentIntent(pendingIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)

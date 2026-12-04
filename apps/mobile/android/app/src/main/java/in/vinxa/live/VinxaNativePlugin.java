@@ -37,6 +37,7 @@ public class VinxaNativePlugin extends Plugin {
     private volatile boolean isCapturing = false;
     private String activeLanguage = "en-IN";
     private String lastPartialText = "";
+    private int consecutiveBusyErrors = 0;
 
     @PluginMethod
     public void isAvailable(PluginCall call) {
@@ -94,6 +95,10 @@ public class VinxaNativePlugin extends Plugin {
     public void stopSpeechCapture(PluginCall call) {
         isCapturing = false;
         mainHandler.post(() -> {
+            if (lastPartialText != null && !lastPartialText.trim().isEmpty()) {
+                emitFinal(lastPartialText.trim());
+            }
+            lastPartialText = "";
             destroyRecognizer();
             Intent serviceIntent = new Intent(getContext(), VinxaRecordingService.class);
             getContext().stopService(serviceIntent);
@@ -171,6 +176,7 @@ public class VinxaNativePlugin extends Plugin {
         speechRecognizer.setRecognitionListener(new RecognitionListener() {
             @Override
             public void onReadyForSpeech(Bundle params) {
+                consecutiveBusyErrors = 0;
                 emitStatus("listening", "Listening on phone microphone");
             }
 
@@ -199,12 +205,26 @@ public class VinxaNativePlugin extends Plugin {
                     emitFinal(lastPartialText.trim());
                 }
                 lastPartialText = "";
-                long delayMs = (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_AUDIO) ? 450L : 150L;
+
+                boolean isBusy = (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_AUDIO);
+                if (isBusy) {
+                    consecutiveBusyErrors += 1;
+                    if (consecutiveBusyErrors >= 3) {
+                        isCapturing = false;
+                        emitStatus("mic_busy", "Microphone busy — tap quick note below to add transcript lines.");
+                        return;
+                    }
+                } else {
+                    consecutiveBusyErrors = 0;
+                }
+
+                long delayMs = isBusy ? 500L : 150L;
                 mainHandler.postDelayed(() -> startRecognizerCycle(), delayMs);
             }
 
             @Override
             public void onResults(Bundle results) {
+                consecutiveBusyErrors = 0;
                 ArrayList<String> matches = results != null
                     ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     : null;
@@ -220,6 +240,7 @@ public class VinxaNativePlugin extends Plugin {
 
             @Override
             public void onPartialResults(Bundle partialResults) {
+                consecutiveBusyErrors = 0;
                 ArrayList<String> matches = partialResults != null
                     ? partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     : null;
