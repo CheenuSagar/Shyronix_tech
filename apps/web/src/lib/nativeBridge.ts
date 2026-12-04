@@ -1,0 +1,276 @@
+import type {
+  ActionItem,
+  Decision,
+  LanguageTag,
+  Meeting,
+  MeetingSummary,
+  TranscriptSegment
+} from '../../../../packages/shared-types/src/index.ts';
+import { triggerFileDownload } from './apiClient.ts';
+
+interface PluginListenerHandle {
+  remove: () => Promise<void>;
+}
+
+interface VinxaNativePluginInterface {
+  isAvailable: () => Promise<{ available: boolean; speechAvailable: boolean }>;
+  startSpeechCapture: (opts: { language: string }) => Promise<{ started: boolean; language: string }>;
+  stopSpeechCapture: () => Promise<{ stopped: boolean }>;
+  shareContent: (opts: {
+    title: string;
+    text?: string;
+    url?: string;
+    fileBase64?: string;
+    fileName?: string;
+    mimeType?: string;
+  }) => Promise<{ shared: boolean }>;
+  addListener: (
+    eventName: 'speechPartial' | 'speechFinal' | 'speechRms' | 'speechStatus',
+    cb: (data: Record<string, unknown>) => void
+  ) => Promise<PluginListenerHandle>;
+}
+
+function getVinxaNativePlugin(): VinxaNativePluginInterface | null {
+  if (typeof window === 'undefined') return null;
+  const cap = (window as unknown as {
+    Capacitor?: { isNativePlatform?: () => boolean; Plugins?: { VinxaNative?: VinxaNativePluginInterface } };
+  }).Capacitor;
+  const plugin = cap?.Plugins?.VinxaNative;
+  return plugin ?? null;
+}
+
+export async function checkNativeSpeechAvailable(): Promise<boolean> {
+  const plugin = getVinxaNativePlugin();
+  if (!plugin) return false;
+  try {
+    const res = await plugin.isAvailable();
+    return Boolean(res?.available && res?.speechAvailable);
+  } catch {
+    return false;
+  }
+}
+
+export function isNativeMobileRuntime(): boolean {
+  return Boolean(getVinxaNativePlugin());
+}
+
+export async function startNativeSpeechCapture(
+  language: LanguageTag,
+  callbacks: {
+    onPartial: (text: string) => void;
+    onFinal: (text: string) => void;
+    onRms: (level: number) => void;
+    onStatus?: (message: string) => void;
+  }
+): Promise<() => Promise<void>> {
+  const plugin = getVinxaNativePlugin();
+  if (!plugin) {
+    throw new Error('Native speech plugin unavailable');
+  }
+
+  const handles: PluginListenerHandle[] = [];
+  handles.push(
+    await plugin.addListener('speechPartial', (ev) => {
+      if (typeof ev.text === 'string' && ev.text.trim()) {
+        callbacks.onPartial(ev.text.trim());
+      }
+    })
+  );
+  handles.push(
+    await plugin.addListener('speechFinal', (ev) => {
+      if (typeof ev.text === 'string' && ev.text.trim()) {
+        callbacks.onFinal(ev.text.trim());
+      }
+    })
+  );
+  handles.push(
+    await plugin.addListener('speechRms', (ev) => {
+      if (typeof ev.level === 'number') {
+        callbacks.onRms(ev.level);
+      }
+    })
+  );
+  handles.push(
+    await plugin.addListener('speechStatus', (ev) => {
+      if (typeof ev.message === 'string' && callbacks.onStatus) {
+        callbacks.onStatus(ev.message);
+      }
+    })
+  );
+
+  const locale = language === 'hi-IN' ? 'hi-IN' : 'en-IN';
+  await plugin.startSpeechCapture({ language: locale });
+
+  return async () => {
+    for (const h of handles) {
+      await h.remove().catch(() => {});
+    }
+    await plugin.stopSpeechCapture().catch(() => {});
+  };
+}
+
+export async function stopNativeSpeechCapture(): Promise<void> {
+  const plugin = getVinxaNativePlugin();
+  if (!plugin) return;
+  await plugin.stopSpeechCapture().catch(() => {});
+}
+
+export async function shareNotesNatively(opts: {
+  title: string;
+  text?: string;
+  url?: string;
+  fileBase64?: string;
+  fileName?: string;
+  mimeType?: string;
+}): Promise<'native' | 'web_share' | 'fallback'> {
+  const plugin = getVinxaNativePlugin();
+  if (plugin) {
+    await plugin.shareContent(opts);
+    return 'native';
+  }
+
+  if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+    if (opts.fileBase64 && opts.fileName) {
+      try {
+        const binary = atob(opts.fileBase64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        const file = new File([bytes], opts.fileName, { type: opts.mimeType ?? 'application/pdf' });
+        if (navigator.canShare?.({ files: [file] })) {
+          await navigator.share({ title: opts.title, text: opts.text, files: [file] });
+          return 'web_share';
+        }
+      } catch {
+        // fall through to text share or download
+      }
+    } else {
+      try {
+        await navigator.share({
+          title: opts.title,
+          text: opts.text,
+          ...(opts.url ? { url: opts.url } : {})
+        });
+        return 'web_share';
+      } catch {
+        // fall through
+      }
+    }
+  }
+
+  if (opts.fileBase64 && opts.fileName) {
+    triggerFileDownload(opts.fileName, opts.fileBase64, opts.mimeType ?? 'application/pdf', true);
+    return 'fallback';
+  }
+
+  const combined = [opts.text, opts.url].filter(Boolean).join('\n\n');
+  if (combined && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(combined).catch(() => {});
+  }
+  return 'fallback';
+}
+
+export function buildShareableSummaryText(
+  meeting: Meeting,
+  summary: MeetingSummary | null,
+  decisions: Decision[],
+  actions: ActionItem[],
+  shareUrl: string | null
+): string {
+  const lines: string[] = [`VINXA LIVE Notes — ${meeting.title}`];
+  if (summary?.overview) {
+    lines.push('', `Summary: ${summary.overview}`);
+  }
+  if (decisions.length > 0) {
+    lines.push('', 'Decisions:');
+    decisions.slice(0, 5).forEach((d, idx) => {
+      lines.push(`${idx + 1}. ${d.title}`);
+    });
+  }
+  if (actions.length > 0) {
+    lines.push('', 'Action Items:');
+    actions.slice(0, 6).forEach((a, idx) => {
+      const due = a.dueDateIso ? ` (Due ${a.dueDateIso})` : a.dueDateSourceText ? ` (${a.dueDateSourceText})` : '';
+      lines.push(`${idx + 1}. ${a.title} — ${a.assigneeName}${due}`);
+    });
+  }
+  if (shareUrl) {
+    lines.push('', `Full Notes: ${shareUrl}`);
+  }
+  return lines.join('\n');
+}
+
+export function generateOfflineFallbackIntelligence(
+  meeting: Meeting,
+  segments: TranscriptSegment[]
+): {
+  summary: MeetingSummary;
+  decisions: Decision[];
+  actionItems: ActionItem[];
+} {
+  const now = new Date().toISOString();
+  const keyPoints = segments.slice(-6).map((s) => `${s.speakerLabel}: ${s.text}`);
+  const overview =
+    segments.length > 0
+      ? `Captured ${segments.length} transcript line(s) for "${meeting.title}" (generated locally on device).`
+      : `Meeting "${meeting.title}" recorded locally.`;
+
+  const decisionRegex = /\b(decided|finalized|approved|agreed|confirmed|freeze|launch)\b/i;
+  const actionRegex = /\b(will|need to|submit|send|share|prepare|follow up|kal|aaj|by tomorrow|action)\b/i;
+
+  const decisions: Decision[] = segments
+    .filter((s) => decisionRegex.test(s.text))
+    .slice(0, 5)
+    .map((s, idx) => ({
+      id: `local_dec_${idx + 1}`,
+      orgId: meeting.orgId,
+      meetingId: meeting.id,
+      projectId: meeting.projectId,
+      title: s.text,
+      rationale: `Captured by ${s.speakerLabel}`,
+      ownerName: s.speakerLabel,
+      status: 'approved',
+      effectiveDate: null,
+      evidenceSegmentId: s.id,
+      evidenceQuote: s.text,
+      createdAt: now,
+      updatedAt: now
+    }));
+
+  const actionItems: ActionItem[] = segments
+    .filter((s) => actionRegex.test(s.text))
+    .slice(0, 6)
+    .map((s, idx) => ({
+      id: `local_act_${idx + 1}`,
+      orgId: meeting.orgId,
+      meetingId: meeting.id,
+      projectId: meeting.projectId,
+      title: s.text,
+      assigneeName: s.speakerLabel,
+      dueDateIso: null,
+      dueDateSourceText: null,
+      priority: 'medium',
+      status: 'open',
+      evidenceSegmentId: s.id,
+      evidenceQuote: s.text,
+      externalRef: null,
+      createdAt: now,
+      updatedAt: now
+    }));
+
+  const summary: MeetingSummary = {
+    id: `local_sum_${meeting.id}`,
+    orgId: meeting.orgId,
+    meetingId: meeting.id,
+    overview,
+    keyPoints,
+    missedMeetingBrief: [overview, ...keyPoints.map((k) => `- ${k}`)].join('\n'),
+    chapters: [],
+    provider: 'offline-local-ondevice',
+    model: 'rule-extractor-v1',
+    generatedAt: now
+  };
+
+  return { summary, decisions, actionItems };
+}

@@ -93,6 +93,7 @@ describe('Frontend Component, Navigation, Form, State, and Responsive Layout Tes
 
     assert.ok(container.textContent?.includes('VINXA LIVE'));
     assert.ok(container.textContent?.includes('Sign In to Command Centre'));
+    assert.ok(container.querySelector('img[src="/vinxa-logo.png"]'));
 
     // Switch to Create Account mode -> Full Name & Org fields appear
     const createTab = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -247,6 +248,8 @@ describe('Frontend Component, Navigation, Form, State, and Responsive Layout Tes
     const css = fs.readFileSync(path.join(WEB_ROOT, 'src', 'styles', 'app.css'), 'utf8');
     assert.ok(css.includes('@media (max-width: 960px)'));
     assert.ok(css.includes('.vx-mobile-toggle'));
+    assert.ok(css.includes('safe-area-inset-top'));
+    assert.ok(css.includes('.vx-video-stage-fullscreen'));
 
     const apiMod = (await vite.ssrLoadModule('/src/lib/apiClient.ts')) as {
       enqueueOfflineSegment: (item: unknown) => unknown[];
@@ -257,6 +260,133 @@ describe('Frontend Component, Navigation, Form, State, and Responsive Layout Tes
     assert.equal(apiMod.loadOfflineQueue().length, 1);
     apiMod.saveOfflineQueue([]);
     assert.equal(apiMod.loadOfflineQueue().length, 0);
+  });
+
+  it('toggles Big Screen fullscreen and Focus view in VideoCallGrid', async () => {
+    const { VideoCallGrid } = (await vite.ssrLoadModule('/src/components/VideoCallGrid.tsx')) as {
+      VideoCallGrid: React.FC<{
+        participants: Array<{
+          peerId: string;
+          displayName: string;
+          stream: null;
+          isLocal?: boolean;
+          micEnabled: boolean;
+          camEnabled: boolean;
+        }>;
+        micEnabled: boolean;
+        camEnabled: boolean;
+        screenSharing: boolean;
+        onToggleMic: () => void;
+        onToggleCam: () => void;
+        onToggleScreen: () => void;
+        onCopyInvite: () => void;
+        onEndCall: () => void;
+      }>;
+    };
+
+    const container = document.getElementById('root')!;
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        React.createElement(VideoCallGrid, {
+          participants: [
+            { peerId: 'local', displayName: 'Aarav', stream: null, isLocal: true, micEnabled: true, camEnabled: true },
+            { peerId: 'p2', displayName: 'Priya', stream: null, micEnabled: false, camEnabled: true }
+          ],
+          micEnabled: true,
+          camEnabled: true,
+          screenSharing: false,
+          onToggleMic: () => {},
+          onToggleCam: () => {},
+          onToggleScreen: () => {},
+          onCopyInvite: () => {},
+          onEndCall: () => {}
+        })
+      );
+    });
+
+    const stage = container.querySelector('.vx-video-stage')!;
+    assert.ok(!stage.classList.contains('vx-video-stage-fullscreen'));
+
+    const bigBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Big Screen')!;
+    await act(async () => {
+      bigBtn.click();
+    });
+    assert.ok(stage.classList.contains('vx-video-stage-fullscreen'));
+
+    const exitBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Exit Big Screen')!;
+    await act(async () => {
+      exitBtn.click();
+    });
+    assert.ok(!stage.classList.contains('vx-video-stage-fullscreen'));
+
+    const focusBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === 'Focus')!;
+    await act(async () => {
+      focusBtn.click();
+    });
+    assert.ok(container.querySelector('.vx-video-spotlight-layout'));
+
+    await act(async () => root.unmount());
+  });
+
+  it('generates offline summary/actions and calls native Capacitor share plugin when available', async () => {
+    const bridge = (await vite.ssrLoadModule('/src/lib/nativeBridge.ts')) as {
+      generateOfflineFallbackIntelligence: (m: Record<string, unknown>, segs: Array<Record<string, unknown>>) => {
+        summary: { overview: string };
+        decisions: Array<{ title: string }>;
+        actionItems: Array<{ title: string }>;
+      };
+      buildShareableSummaryText: (
+        m: Record<string, unknown>,
+        s: { overview: string } | null,
+        d: Array<{ title: string }>,
+        a: Array<{ title: string; assigneeName: string; dueDateIso: string | null; dueDateSourceText: string | null }>,
+        url: string | null
+      ) => string;
+      shareNotesNatively: (opts: Record<string, unknown>) => Promise<string>;
+      checkNativeSpeechAvailable: () => Promise<boolean>;
+    };
+
+    const intel = bridge.generateOfflineFallbackIntelligence(
+      { id: 'm1', orgId: 'o1', projectId: null, title: 'Customer Demo' },
+      [
+        { id: 's1', speakerLabel: 'Sales Lead', text: 'We finalized the annual pricing tier today.' },
+        { id: 's2', speakerLabel: 'Customer', text: 'Rohan will send the signed agreement kal sham tak.' }
+      ]
+    );
+    assert.equal(intel.decisions.length, 1);
+    assert.equal(intel.actionItems.length, 1);
+
+    const shareMsg = bridge.buildShareableSummaryText(
+      { title: 'Customer Demo' },
+      intel.summary,
+      intel.decisions,
+      intel.actionItems as never,
+      'https://vinxa-live-api.onrender.com/?share=tok1'
+    );
+    assert.ok(shareMsg.includes('Customer Demo'));
+    assert.ok(shareMsg.includes('Decisions:'));
+    assert.ok(shareMsg.includes('Action Items:'));
+
+    let sharedPayload: Record<string, unknown> | null = null;
+    (dom.window as unknown as { Capacitor?: unknown }).Capacitor = {
+      Plugins: {
+        VinxaNative: {
+          isAvailable: async () => ({ available: true, speechAvailable: true }),
+          shareContent: async (payload: Record<string, unknown>) => {
+            sharedPayload = payload;
+            return { shared: true };
+          }
+        }
+      }
+    };
+
+    assert.equal(await bridge.checkNativeSpeechAvailable(), true);
+    const mode = await bridge.shareNotesNatively({ title: 'Customer Demo', text: shareMsg });
+    assert.equal(mode, 'native');
+    assert.ok(sharedPayload);
+    delete (dom.window as unknown as { Capacitor?: unknown }).Capacitor;
   });
 
   it('automatically refreshes expired access token on 401 and retries request', async () => {
