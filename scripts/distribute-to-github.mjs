@@ -95,7 +95,14 @@ function collectFiles(dir, base = dir) {
     if (['node_modules', 'data', 'dist', '.git', 'target', '.gradle', 'build', 'release', 'captures'].includes(entry.name)) {
       continue;
     }
-    if (entry.name === '.env' || entry.name === 'local.properties' || entry.name.endsWith('.apk') || entry.name.endsWith('.aab')) {
+    if (
+      entry.name === '.env' ||
+      entry.name === 'local.properties' ||
+      entry.name.endsWith('.apk') ||
+      entry.name.endsWith('.aab') ||
+      entry.name.endsWith('.exe') ||
+      entry.name.endsWith('.msi')
+    ) {
       continue;
     }
     const full = path.join(dir, entry.name);

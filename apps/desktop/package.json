@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test tests/*.test.ts",
-    "build": "node ../../scripts/build-desktop.mjs"
+    "build": "node ../../scripts/build-desktop.mjs",
+    "build:pc": "node ../../scripts/build-windows-exe.mjs"
   }
 }
