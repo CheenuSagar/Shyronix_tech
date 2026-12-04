@@ -387,6 +387,27 @@ describe('Frontend Component, Navigation, Form, State, and Responsive Layout Tes
     assert.equal(mode, 'native');
     assert.ok(sharedPayload);
     delete (dom.window as unknown as { Capacitor?: unknown }).Capacitor;
+
+    const localPdf = (bridge as unknown as {
+      buildLocalMeetingPdfExport: (
+        m: Record<string, unknown>,
+        s: unknown,
+        d: unknown[],
+        a: unknown[],
+        segs: Array<Record<string, unknown>>,
+        redacted: boolean
+      ) => { filename: string; contentType: string; contentBase64: string };
+    }).buildLocalMeetingPdfExport(
+      { id: 'm1', title: 'Customer Demo', status: 'completed', language: 'hi-en', durationMs: 5000 },
+      intel.summary,
+      intel.decisions,
+      intel.actionItems,
+      [{ id: 's1', speakerLabel: 'Sales Lead', startMs: 1000, text: 'We finalized the annual pricing tier today.', redactedText: 'We finalized the annual pricing tier today.' }],
+      false
+    );
+    assert.equal(localPdf.filename, 'customer-demo.pdf');
+    assert.equal(localPdf.contentType, 'application/pdf');
+    assert.ok(atob(localPdf.contentBase64).startsWith('%PDF-1.4'));
   });
 
   it('automatically refreshes expired access token on 401 and retries request', async () => {
